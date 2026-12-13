@@ -1,7 +1,7 @@
 // Live cosmetic recolours by draw: see recolour.h.
 //
 // The textures are found in the user's own game files (each option names its files and which of their textures it
-// wants), once, on the first texture upload: only their sizes and a hash of their bytes are kept. An uploaded texture
+// wants), once: only their sizes and a hash of their bytes are kept. An uploaded texture
 // of the same size, mip count and bytes is that texture (the game uploads the files' block-linear data as is, the way
 // texpatch.c recognises the tunic). The renderers ask recolour_class_of for each texture a draw samples and, for a
 // draw with a class, set the per-draw tint from recolour_tint.
@@ -10,6 +10,9 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#ifdef __ORBIS__
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,7 +85,12 @@ typedef struct {
 
 static CRef *g_cr;
 static int g_ncr, g_cap;
+#ifdef __ORBIS__
+enum { INDEX_IDLE, INDEX_LOADING, INDEX_READY, INDEX_UNAVAILABLE };
+static _Atomic int g_index_state;
+#else
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+#endif
 
 static uint64_t hash64(const uint8_t *p, size_t n) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
@@ -115,6 +123,7 @@ static bool rd_at(FILE *f, uint64_t at, void *buf, size_t n) {
 static int64_t find_bntx(FILE *f) {
     enum { CH = 1 << 20 };
     uint8_t *b = malloc(CH + 8);
+    if (!b) return -1;
     int64_t found = -1;
     uint64_t at = 0;
     size_t keep = 0, n;
@@ -136,8 +145,11 @@ static void add(uint16_t w, uint16_t h, uint16_t levels, uint32_t size, uint64_t
     for (int i = 0; i < g_ncr; i++)  // (files share textures: the first class wins)
         if (g_cr[i].hash == hash && g_cr[i].size == size && g_cr[i].w == w && g_cr[i].h == h) return;
     if (g_ncr == g_cap) {
-        g_cap = g_cap ? g_cap * 2 : 256;
-        g_cr = realloc(g_cr, sizeof *g_cr * (size_t)g_cap);
+        int cap = g_cap ? g_cap * 2 : 256;
+        CRef *refs = realloc(g_cr, sizeof *g_cr * (size_t)cap);
+        if (!refs) return;
+        g_cr = refs;
+        g_cap = cap;
     }
     g_cr[g_ncr] = (CRef){w, h, levels, (uint16_t)cls, size, hash, {0}};
     snprintf(g_cr[g_ncr++].name, sizeof g_cr->name, "%s", name);
@@ -173,7 +185,7 @@ static int scan_file(const RecolourOption *o, int src) {
                 uint8_t dp[8];
                 if (!size || size > (64u << 20) || !rd_at(f, (uint64_t)base + data_ptrs, dp, 8)) continue;
                 uint8_t *data = malloc(size);
-                if (rd_at(f, (uint64_t)base + rd64(dp), data, size)) {
+                if (data && rd_at(f, (uint64_t)base + rd64(dp), data, size)) {
                     add((uint16_t)w, (uint16_t)h, (uint16_t)levels, size, hash64(data, size), cls, name);
                     got++;
                 }
@@ -200,8 +212,52 @@ static void load(void) {
     LOG("[recolour] game files read in %.0f ms\n", (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
+#ifdef __ORBIS__
+bool recolour_ps4_ready(void) {
+    return atomic_load_explicit(&g_index_state, memory_order_acquire) == INDEX_READY;
+}
+
+static bool needs_index(void) {
+    if (getenv("LARECOMP_RECOLOUR_NAMES")) return true;
+    const RecolourOption *const *opts = game_other() ? g_options_eow : g_options;
+    for (int k = 0; opts[k]; k++) {
+        const RecolourOption *o = opts[k];
+        for (int cls = o->cls_lo; cls <= o->cls_hi; cls++) {
+            float tint[8] = {0};
+            if (o->tint(cls, tint)) return true;
+        }
+    }
+    return false;
+}
+
+static void *load_index(void *unused) {
+    (void)unused;
+    plat_thread_default_core();
+    load();
+    atomic_store_explicit(&g_index_state, INDEX_READY, memory_order_release);
+    return NULL;
+}
+
+void recolour_ps4_request(void) {
+    if (atomic_load_explicit(&g_index_state, memory_order_acquire) != INDEX_IDLE || !needs_index()) return;
+    atomic_store_explicit(&g_index_state, INDEX_LOADING, memory_order_relaxed);
+    pthread_t thread;
+    int err = pthread_create(&thread, NULL, load_index, NULL);
+    if (err == 0) {
+        pthread_detach(thread);
+    } else {
+        atomic_store_explicit(&g_index_state, INDEX_UNAVAILABLE, memory_order_relaxed);
+        LOG("[recolour] cannot start cosmetics index: %d\n", err);
+    }
+}
+#endif
+
 int recolour_identify(const NvnTexture *t, uint64_t total) {
+#ifdef __ORBIS__
+    if (!recolour_ps4_ready()) return -1;
+#else
     pthread_once(&g_once, load);
+#endif
     uint32_t hsize[4] = {0};
     uint64_t hval[4] = {0};
     int nh = 0;
@@ -227,16 +283,25 @@ int recolour_identify(const NvnTexture *t, uint64_t total) {
 }
 
 const char *recolour_name(int id) {
+#ifdef __ORBIS__
+    if (!recolour_ps4_ready()) return NULL;
+#endif
     if (id < TEXPATCH_RECOLOUR_BASE || id - TEXPATCH_RECOLOUR_BASE >= g_ncr) return NULL;
     return g_cr[id - TEXPATCH_RECOLOUR_BASE].name;
 }
 
 int recolour_class_of(int id) {
+#ifdef __ORBIS__
+    if (!recolour_ps4_ready()) return 0;
+#endif
     if (id < TEXPATCH_RECOLOUR_BASE || id - TEXPATCH_RECOLOUR_BASE >= g_ncr) return 0;
     return g_cr[id - TEXPATCH_RECOLOUR_BASE].cls;
 }
 
 static bool active(int cls) {
+#ifdef __ORBIS__
+    if (!recolour_ps4_ready()) return false;
+#endif
     float t[8] = {0};
     for (int k = 0; g_opts[k]; k++)
         if (cls >= g_opts[k]->cls_lo && cls <= g_opts[k]->cls_hi) return g_opts[k]->tint(cls, t);
@@ -269,6 +334,9 @@ void recolour_tint_draw(const int cls[2], float tint[RECOLOUR_TINT_FLOATS]) {
 }
 
 void recolour_tint(int cls, float tint[8]) {
+#ifdef __ORBIS__
+    if (!recolour_ps4_ready()) return;
+#endif
     for (int k = 0; g_opts[k]; k++)
         if (cls >= g_opts[k]->cls_lo && cls <= g_opts[k]->cls_hi) {
             g_opts[k]->tint(cls, tint);

@@ -1606,8 +1606,9 @@ static void compose(id<MTLCommandBuffer> cb, NvnTexture *t, id<MTLTexture> dst, 
             hold_fx = fx, hold_fy = fy;
         }
         g_shot_frac[0] = fx; g_shot_frac[1] = fy;
-        // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result)
-        if (g_settings.antialias == AA_SMAA) {
+        // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result). Metal has
+        // no FXAA path of its own: FXAA is run as SMAA here (on the PS4 it is the Vulkan backend's own cheap pass).
+        if (g_settings.antialias != AA_OFF) {
             [enc endEncoding];
             src = smaa_encode(cb, src, fx, fy);
             MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];

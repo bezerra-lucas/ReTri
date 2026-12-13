@@ -876,17 +876,19 @@ static void tab_display(void) {
     int win_h = g_win_px_h > 1 ? g_win_px_h : (int)ImGui::GetIO().DisplaySize.y;
     bool below = rm == RES_Q25 || rm == RES_Q50 || rm == RES_Q75 || (lines > 0 && lines < win_h);
     bool scaled = dyn || below;  // (no line to Resolution: Dynamic turns it on too - user 2026-11-12)
-    {   // each OS's own upscaler next to bilinear (UPSCALE_SHARP: MetalFX on macOS, AMD FSR 1 on Windows)
+    {   // Off, bilinear, or each OS's own upscaler (UPSCALE_SHARP: MetalFX on macOS, AMD FSR 1 on Windows)
+        static const int ups_val[] = {UPSCALE_OFF, UPSCALE_BILINEAR, UPSCALE_SHARP};
 #ifdef __APPLE__
-        static const char *ups[] = {LN("Bilinear"), LN("MetalFX")};
-        const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. MetalFX is "
-                            "Apple's upscaler and looks sharper, Bilinear is plain and soft.");
+        static const char *ups[] = {LN("Off"), LN("Bilinear"), LN("MetalFX")};
+        const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. Off keeps the "
+                            "image's own pixels, MetalFX is Apple's upscaler and looks sharper, Bilinear is plain and soft.");
 #else
-        static const char *ups[] = {LN("Bilinear"), LN("AMD FSR 1")};
-        const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. AMD FSR 1 "
-                            "sharpens edges as it scales, Bilinear is plain and soft.");
+        static const char *ups[] = {LN("Off"), LN("Bilinear"), LN("AMD FSR 1")};
+        const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. Off keeps the "
+                            "image's own pixels, AMD FSR 1 sharpens edges as it scales, Bilinear is plain and soft.");
 #endif
-        int ui = g_settings.upscaler == UPSCALE_BILINEAR ? 0 : 1;
+        int ui = g_settings.upscaler == UPSCALE_OFF ? 0 : g_settings.upscaler == UPSCALE_BILINEAR ? 1 : 2;
+        int udef = g_default_upscaler == UPSCALE_OFF ? 0 : g_default_upscaler == UPSCALE_BILINEAR ? 1 : 2;
         char udm[1024];
         if (!scaled) {  // (renders at the window's size or above: nothing to scale up)
             snprintf(udm, sizeof udm, "%s\n\n%s", L(ud),
@@ -896,13 +898,19 @@ static void tab_display(void) {
             opt_disable_next();  // (its note says why, in place of a "Needs" line: no one value turns it on)
         }
         preview_text(LN("Configure how the game is scaled up to fit your window."), NULL);
-        if (opt_preview("Upscaler", &ui, ups, 2, g_default_upscaler == UPSCALE_BILINEAR ? 0 : 1, ud))
-            g_settings.upscaler = ui ? UPSCALE_SHARP : UPSCALE_BILINEAR, g_settings.upscaler_auto = false;
+        if (opt_preview("Upscaler", &ui, ups, 3, udef, ud))
+            g_settings.upscaler = ups_val[ui], g_settings.upscaler_auto = false;
     }
-    static const char *aa[] = {LN("Off"), LN("SMAA")};
-    preview_text(LN("Configure the smoothing of jagged edges. SMAA keeps textures sharp."), NULL);
-    opt_preview("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
-               "Smooths jagged edges. SMAA keeps textures sharp and helps most at a lower internal resolution.");
+    static const char *aa[] = {LN("Off"), LN("FXAA"), LN("SMAA")};
+    preview_text(LN("Configure the smoothing of jagged edges."), NULL);
+    opt_preview("Anti-aliasing", &g_settings.antialias, aa, 3,
+#if defined(__ORBIS__)
+               AA_FXAA,  // (the PS4's default: settings.c; one cheap pass, the console's AA)
+#else
+               AA_OFF,
+#endif
+               "Smooths jagged edges. FXAA is one cheap pass and softens the image a little; SMAA keeps textures "
+               "sharper at three passes and helps most at a lower internal resolution.");
     static const char *ao[] = {LN("Default"), LN("High"), LN("Off")};
     preview_text(LN("Configure the soft shadows where objects meet the ground and walls."), NULL);
     opt_preview("Ambient occlusion", &g_settings.ao_quality, ao, 3, AO_SWITCH,

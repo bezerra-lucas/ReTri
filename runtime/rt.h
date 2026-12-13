@@ -47,7 +47,7 @@ extern uint64_t g_guest_lo;
 #define GUEST_LO     GUEST_CANON
 #endif
 // (each region's offset from GUEST_LO: constants, so the layout is checked below whether the start is one or not)
-#if PLAT_IOS                                          // (packed: the modules end at +0x8E04000, EoW's main 64 MB at +0,
+#if PLAT_IOS || defined(__ORBIS__)                    // (packed: the modules end at +0x8E04000, EoW's main 64 MB at +0,
 #define GUEST_SIZE       0x0152000000ull                 //  its sdk 14 MB at +0x8000000 (games.h); LA's end lower) 5.28 GB
 #define HLE_OFF          0x000A000000ull
 #define TLS_OFF          (HLE_OFF + 0x0001000000ull)
@@ -79,7 +79,11 @@ extern uint64_t g_guest_lo;
 #define ALIAS_BASE       (GUEST_LO + ALIAS_OFF)          // alias region (svcMapMemory targets)
 #define HEAP_BASE        (GUEST_LO + HEAP_OFF)
 #define GUEST_STACK_BASE (GUEST_LO + GUEST_STACK_OFF)
+#ifdef __ORBIS__
+#define HEAP_MAX         0x0080000000ull   // 2.0 GB (PS4 Slim unified GDDR5 budget)
+#else
 #define HEAP_MAX         0x00D0000000ull   // 3.25 GB
+#endif
 // (no region over another; the stacks' end: kernel.h, which has their size)
 _Static_assert(HLE_OFF + HLE_SIZE <= TLS_OFF && TLS_OFF + TLS_SIZE <= HLE_HEAP_OFF && HLE_HEAP_OFF + HLE_HEAP_SIZE <= HEAP_OFF,
                "the HLE regions overlap");

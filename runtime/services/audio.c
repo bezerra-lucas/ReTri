@@ -12,6 +12,13 @@
 #include "../settings.h"
 #include "../ipc.h"
 
+#ifdef __ORBIS__
+#include "ps4_kit.h"
+#include "ps4_kit_diag.h"
+// The PS4 shim's stream: waits on the pump's consumption (SDL3 has no such call)
+extern bool SDL_Ps4AudioStreamWaitDrain(SDL_AudioStream *st, int below_bytes, int timeout_ms);
+#endif
+
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater; MIT, Ryujinx Team and Contributors,
 // third_party/ryujinx/LICENSE.txt).
@@ -102,6 +109,33 @@ static bool audio_paused(void) { return atomic_load(&g_paused); }
 static void audio_track_lock(bool on);
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// Waits until the stream's queue drains below `bytes`: the device pump signals its consumption (polling 1 ms here
+// woke the render thread between device periods); the timeout keeps a stuck output harmless.
+static void stream_wait_drain(SDL_AudioStream *st, int bytes) {
+#ifdef __ORBIS__
+    SDL_Ps4AudioStreamWaitDrain(st, bytes, 20);
+#else
+    (void)st, (void)bytes;
+    struct timespec ts = {0, 1000000};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+// A reset joins the outputs' threads; one stuck in a blocking output must not hang it (left running after `ms`)
+static void join_timeout(pthread_t t, int ms) {
+#ifdef __ORBIS__
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    if (pthread_timedjoin_np(t, NULL, &ts) != 0) LOG("[audio] thread still busy after %d ms (not joined)\n", ms);
+#else
+    (void)ms;
+    pthread_join(t, NULL);
+#endif
+}
 
 // A guest address range the DSP may read: inside the guest window. The game hands these over in its voice
 // records; one read from a wrong offset (or a bad record) must not crash the audio thread.
@@ -659,6 +693,10 @@ static int queue_target(Renderer *r, uint32_t N, int *period) {
 
 static void *renderer_tick(void *arg) {
     Renderer *r = arg;
+#ifdef __ORBIS__
+    ps4_watch_thread("retri-audren");
+    ps4_kit_set_thread_priority(400);
+#endif
     float out[6 * 4096];
     uint32_t N = r->sample_count > 4096 ? 4096 : r->sample_count;
     uint64_t next = 0;
@@ -690,8 +728,7 @@ static void *renderer_tick(void *arg) {
                 nanosleep(&ts, NULL);
             }
             while (SDL_GetAudioStreamQueued(r->stream) >= target + period && !r->quit) {  // (ahead of the device's clock)
-                struct timespec ts = {0, 1000000};
-                nanosleep(&ts, NULL);
+                stream_wait_drain(r->stream, target + period);
                 next = 0;
             }
             if (next) next += (uint64_t)N * 1000000000ull / r->sample_rate;
@@ -1161,7 +1198,7 @@ void audio_set_background(bool bg) {
 
 static void audout_free(AudioOut *a) {
     a->quit = true;
-    pthread_join(a->thread, NULL);
+    join_timeout(a->thread, 300);
     if (a->stream) SDL_DestroyAudioStream(a->stream);
     if (a->wav) fclose(a->wav);
     free(a);
@@ -1187,7 +1224,7 @@ RT_ON_RESET(audio_reset) {
         Renderer *r = g_rens[i];
         if (r) {
             r->quit = true;
-            pthread_join(r->thread, NULL);
+            join_timeout(r->thread, 300);
             if (r->stream) SDL_DestroyAudioStream(r->stream);
             if (r->wav) { wav_header(r->wav, r->wav_bytes, r->wav_ch); fclose(r->wav); }
             for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);
@@ -1213,6 +1250,10 @@ void audio_stop_all(void) { audio_reset(); }
 // stream plays the role of the hardware queue. Without a device, buffers are released in real time.
 static void *audout_thread(void *arg) {
     AudioOut *a = arg;
+#ifdef __ORBIS__
+    ps4_watch_thread("retri-audout");
+    ps4_kit_set_thread_priority(400);
+#endif
     uint32_t ch = a->channels ? a->channels : 2;
     int target = 0;
     if (a->stream) {
@@ -1232,7 +1273,7 @@ static void *audout_thread(void *arg) {
         if (a->stream) {
             apply_gain(a->stream);
             if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
-            while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+            while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) stream_wait_drain(a->stream, target);
         } else {
             uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
             struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};

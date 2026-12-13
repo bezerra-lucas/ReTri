@@ -713,6 +713,13 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     bool periodic = frame - b->full_frame >= 120 && full_hash_budget >= total;  // (safety net: a full hash now and then)
     if (!full && periodic) { full = true; full_hash_budget -= total; }
     bool identified_now = !b->tp;  // (button prompts / Hero Mode icon: re-uploaded when their look changes)
+#ifdef __ORBIS__
+    if (!b->recolour_checked && recolour_ps4_ready()) {
+        b->recolour_checked = true;
+        // Textures already uploaded before the worker finished can now be identified without a GPU upload.
+        identified_now = b->tp <= 0;
+    }
+#endif
     if (identified_now) b->tp = texpatch_marker(t);
     bool restyle = b->tp > 0 && b->tp <= TEXPATCH_RECOLOUR_BASE && b->uploaded && b->tp_gen != texpatch_generation();
     // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU

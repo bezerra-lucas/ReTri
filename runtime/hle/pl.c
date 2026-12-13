@@ -355,6 +355,12 @@ static void load_fonts(void) {
             }
             // ChineseTraditional, before the OS's fonts where none is known: the bundled Noto Sans TC
             if (t == F_ZH_TW && bundled_zh_tw_first && first_substitute && load_bundled_zh_tw(&fonts[t])) break;
+            // Latin / Cyrillic text (pt-BR, es, fr, de, it, nl, ru): the bundled DejaVu Sans first - its accents,
+            // shapes and widths are the Latin ones. BIZ UDPGothic is a Japanese gothic and draws Latin off-width.
+            if (bundled_first && t == F_STD && first_substitute && !std_native &&
+                rt_resource("DejaVuSans.ttf", "third_party/fonts/DejaVu/DejaVuSans.ttf", bundled, sizeof bundled) &&
+                load_one_checked(bundled, &fonts[t], true))
+                break;
             // Standard, before the OS's fonts where none is known (or none the game can use: Windows 10): the
             // bundled BIZ UDPGothic (a Japanese gothic too: not for Russian)
             if (bundled_first && t == F_STD && first_substitute && !cyrillic &&

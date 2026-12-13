@@ -14,12 +14,41 @@ volatile uint64_t g_vsync_ns;     // plat_now_ns() of the latest (stored after t
                                   // also frame interpolation's game timeline)
 uint64_t g_native_window;
 
+static void vi_signal_vsync(uint64_t now) {
+    // Pause on focus lost (Video tab): no vsync while the window isn't in front, so the game waits on it - still
+    // (test runs' windows don't take the focus: never there)
+    extern bool ui_window_focused(void);
+    static int test_run = -1;
+    if (test_run < 0) test_run = getenv("LARECOMP_HIDDEN") || getenv("LARECOMP_WINDOW_SHOT");
+    if (g_settings.pause_unfocused && !test_run && !ui_window_focused()) return;
+    __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vsync_ns, now, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_klock);
+    kernel_signal(vsync_event);
+    pthread_mutex_unlock(&g_klock);
+}
+
 static void *vsync_thread(void *arg) {
     (void)arg;
     const uint64_t period = 16666667;
     plat_thread_realtime(period);
     plat_thread_perf_core(PLAT_PERF_VSYNC);
     uint64_t next = plat_now_ns();
+#ifdef __ORBIS__
+    extern int ps4kit_wait_vblank(unsigned timeout_us);
+    const char *native_env = getenv("LARECOMP_PS4_NATIVE_VSYNC");
+    if (!native_env || atoi(native_env) != 0) {
+        // Use the same clock as the VideoOut flips so the guest and display stay in phase.
+        if (ps4kit_wait_vblank(35000)) {
+            LOG("[vi] using PS4 VideoOut vblank events\n");
+            do {
+                vi_signal_vsync(plat_now_ns());
+            } while (ps4kit_wait_vblank(35000));
+        }
+        LOG("[vi] PS4 VideoOut vblank unavailable, using software timing\n");
+        next = plat_now_ns();
+    }
+#endif
     for (;;) {
         next += period;
         plat_sleep_until_ns(next);
@@ -34,17 +63,7 @@ static void *vsync_thread(void *arg) {
                                     ui_window_focused(), rt == 0 ? "holds" : rt == 1 ? "was gone: set again" : "unknown");
             next = now;  // don't burst-signal to catch up
         }
-        // Pause on focus lost (Video tab): no vsync while the window isn't in front, so the game waits on it - still
-        // (test runs' windows don't take the focus: never there)
-        extern bool ui_window_focused(void);
-        static int test_run = -1;
-        if (test_run < 0) test_run = getenv("LARECOMP_HIDDEN") || getenv("LARECOMP_WINDOW_SHOT");
-        if (g_settings.pause_unfocused && !test_run && !ui_window_focused()) continue;
-        __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_vsync_ns, now, __ATOMIC_RELEASE);
-        pthread_mutex_lock(&g_klock);
-        kernel_signal(vsync_event);
-        pthread_mutex_unlock(&g_klock);
+        vi_signal_vsync(now);
     }
     return NULL;
 }

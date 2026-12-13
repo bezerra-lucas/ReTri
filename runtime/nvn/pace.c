@@ -100,7 +100,23 @@
 // fresh try, with a hitch's grace; frames that don't fit hold again as on a first try. Dynamic's own steps are not
 // a setting change: its scale follows the load, and a reset there would bring back the 60 / 30 flicker on the edge.
 // LARECOMP_PACE=0: off (the game's own choice, flips and all).
+// The console (PS4): its frames are not near the limit at all for whole scenes - 8.1 fps, 124 ms a frame in the log
+// of 2026-12-11's overworld, where the 30 fps mode's two world steps a frame are the only thing that keeps it moving.
+// Two rules written for machines that reach 60 broke there: a frame over 100 ms was a load / hitch and restarted the
+// window (every frame at 8 fps is over 100 ms, so nothing filled and no hold ever happened - a 60 s log with no
+// [pace] line at all), and the ways back counted frames (60 and 150), which at 8 fps are 7.4 s and 18 s rather than
+// 2 and 5. So stalls are relative to what the machine has been doing, the hold also takes 30 frames over in a row
+// with the median over two frames' budget (0.5 s, not 7.4 s), the ways back are times with a floor of frames, and the
+// backoff resets after 30 s. EoW's own 30 / 60 switch was off (rt_other_fps_limit) - the hold is the game's 30 fps
+// mode again.
 #define PACE_SLOW_NS 20000000ull
+// The values that paragraph is about (the console's own): no window, no 2 s / 5 s waits and no minute-long backoff at
+// 8 fps - the times are the console's frames, not a 60 fps machine's. The GPU limits stay the ones below: the log's
+// scenes are 3x over them, and nothing measured them at 1080p on the console's flip present yet.
+#define PACE_BACKOFF_MAX 16
+#define PACE_RESET_NS 30000000000ull  // (a backoff ends after this long at 60: see above)
+#define PACE_HOLD_MED_MS 33.0f        // (a median over two frames' budget: 60 is out of reach, the 30 mode halves it)
+#define PACE_FAST_HOLD 30             // (and this many frames over in a row: 0.5 s at 60, 3.7 s at 8 fps)
 #define PACE_GPU_MS 15.0  // (16.7 ms a frame at 60, less some for the window image and jitter)
 // A hold that frames shown late started (see pace_frame): the GPU's own time must leave room for the window's image and
 // the present: 13 ms (78% of 16.7). Measured on an M3 Max at 5120x1440: back at 13.8 ms, slow motion at once; at
@@ -116,6 +132,12 @@
 #define PACE_GRACE_MAX_NS 4000000000ull  // a render scale change's grace at most (see above)
 #define PACE_SETTLE_FRAMES 10            // ... ends once this many frames in a row are on time
 #define PACE_CPU_MS 16.2                 // a frame the CPU alone made slow: the game thread's or the render thread's time over this
+// The two ways back to 60 count frames of clear headroom; on a slow machine 60 frames are not the 2 s they were meant to
+// be (7.4 s at 8 fps), so each way is a time - and a floor of frames, so a burst of 3 clear frames at 8 fps doesn't do.
+#define PACE_CLEAR_NS 2000000000ull
+#define PACE_ENOUGH_NS 5000000000ull
+#define PACE_CLEAR_MIN 40
+#define PACE_ENOUGH_MIN 60
 extern __thread uint64_t g_blocked_ns;  // kernel.c: this thread's time blocked in waits / sleeps
 static bool pace_slow;
 static uint64_t stat_pace_over;
@@ -169,9 +191,12 @@ static bool hold_30(bool on) {
 // for the next vsync, not one already passed). Held, a frame that started after vsync S may not let the game start
 // the next one before S + 2: if vsync S + 1 hasn't come yet, wait for it here. (The time counts as blocked: idle.)
 extern volatile uint64_t g_vsync_count, g_vsync_ns;  // runtime/hle/vi.c
+// The vsync count the game last went on from here (its next frame: from the vsync after). Another game keeps its own
+// (pace_other_cadence, at its acquire, with the game's interval): this wait would be a second one from a different
+// anchor and add a vsync to every held frame there.
+static uint64_t v_exit;
 static void hold_cadence(bool held) {
-    static uint64_t v_exit;  // the vsync count when the game last went on from here (its next frame: from the vsync after)
-    if (held && v_exit) {
+    if (held && v_exit && !game_other()) {
         uint64_t target = v_exit + 2, t0 = plat_now_ns(), n;
         // (bounded: a stalled vsync timer must not stall the game - two vsyncs and a bit at most)
         for (;;) {
@@ -184,7 +209,7 @@ static void hold_cadence(bool held) {
         }
         g_blocked_ns += plat_now_ns() - t0;
     }
-    v_exit = __atomic_load_n(&g_vsync_count, __ATOMIC_ACQUIRE);
+    if (!game_other()) v_exit = __atomic_load_n(&g_vsync_count, __ATOMIC_ACQUIRE);
 }
 
 static float median60(const float *v) {
@@ -251,15 +276,23 @@ static void spike_test(void) {
 
 // The scene a frame shows, for the way back to 60 (see above): 0 when it isn't gameplay (no save in play, or no world on
 // screen: the pause menu, title, file select), else the level and camera zone, hashed.
+// Another game has no LA save in play (game_in_play is LA's) and no LA camera zone: its level is the level file last
+// read, and a level's jump request object is what "in play" is there (runtime/hle/warp_other.c). Without this every
+// EoW frame was "not gameplay": the scene never armed, so the hold could be entered but never left, and slowframe.c
+// filed the whole overworld under "during loads" (105 frames in the reference log).
 static uint64_t pace_scene(void) {
     extern int game_in_play(void);              // hle/warp.c
     extern bool world_on_screen(void);          // hle/mirror.c
     extern const char *game_level_name(void);   // hle/widescreen.c
     extern uint64_t game_camera_zone(void);     // hle/widescreen.c
-    if (!game_in_play() || !world_on_screen()) return 0;
+    extern int warp_other_in_play(void);            // hle/warp_other.c
+    extern const char *warp_other_current_level(void);  // hle/warp_other.c
+    bool play = game_other() ? warp_other_in_play() : game_in_play();
+    if (!play || !world_on_screen()) return 0;
     uint64_t h = 1469598103934665603ull;  // (FNV-1a)
-    for (const char *c = game_level_name(); *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
-    h = (h ^ game_camera_zone()) * 1099511628211ull;
+    for (const char *c = game_other() ? warp_other_current_level() : game_level_name(); *c; c++)
+        h = (h ^ (uint8_t)*c) * 1099511628211ull;
+    if (!game_other()) h = (h ^ game_camera_zone()) * 1099511628211ull;  // (no camera zone in another game)
     return h ? h : 1;
 }
 
@@ -271,6 +304,10 @@ void pace_other_cadence(void) {
     extern int g_nvn_present_interval;
     static uint64_t v_exit;
     int interval = g_nvn_present_interval < 1 ? 1 : g_nvn_present_interval > 4 ? 4 : g_nvn_present_interval;
+    // Held, the 30 fps mode's cadence is two vsyncs a frame whatever the game's own interval says right now (a hold
+    // is set this frame, the game's nvnWindowSetPresentInterval follows a frame later; and at 8 fps it is the cadence
+    // alone that keeps the 30 mode at 30 - otherwise two world steps in one vsync would run the game at double speed).
+    if (pace_slow && interval < 2) interval = 2;
     if (v_exit) {
         uint64_t target = v_exit + (uint64_t)interval, t0 = plat_now_ns();
         for (;;) {  // (bounded, as hold_cadence: a stalled vsync timer must not stall the game)
@@ -323,6 +360,57 @@ void pace_hud(PaceHud *h) {
 static double gpu_avg = -1;
 double pace_gpu_frame_ms(void) { return gpu_avg; }
 
+// The waits of the ways back, from their base and the backoff (the clear way capped at 4x, as its frame count was)
+static uint64_t wait_ns(uint64_t base, int backoff, int cap) { return base * (uint64_t)(backoff < cap ? backoff : cap); }
+
+// The early hold (see the constants): a median over two frames' budget and a run of frames over, without waiting for
+// the window to fill. Dynamic resolution above its floor keeps the GPU's frames (Resolution first).
+static bool fast_hold_wanted(float med, int over, int dyn) { return dyn != 2 && med >= PACE_HOLD_MED_MS && over >= PACE_FAST_HOLD; }
+
+// LARECOMP_FPS_LOG[=<ms>] (default 10000): one "[fps]" line per interval - the frame rate, the frame times (median,
+// p95, worst) and what a frame's time is made of. A console run is read from its log: a photo of the overlay misses
+// the moment, and the log survives a crash. 0: off. ([slow], slowframe.c, has the frames themselves, its own limit.)
+static void fps_log(uint64_t p, uint64_t tc, uint64_t rc, double gpu_ms, int gameplay) {
+    static long every = -1;
+    static uint64_t at, n, over;
+    static float ring[120];
+    static int nf, ri;
+    if (every < 0) {
+        const char *e = getenv("LARECOMP_FPS_LOG");
+        every = e ? atol(e) : 10000;
+        if (every < 0) every = 0;
+    }
+    if (!every) return;
+    uint64_t now = plat_now_ns();
+    if (!at) { at = now; return; }
+    double ms = p / 1e6;
+    n++, over += ms > 16.7;
+    if (nf < 120) nf++;
+    ring[ri] = (float)ms, ri = (ri + 1) % 120;
+    if (now - at < (uint64_t)every * 1000000ull) return;
+    int k = nf;
+    float s[120];
+    for (int i = 0; i < k; i++) s[i] = ring[(ri - k + i + 120) % 120];
+    for (int i = 1; i < k; i++)  // (insertion sort: once per interval)
+        for (int j = i; j > 0 && s[j - 1] > s[j]; j--) { float t = s[j]; s[j] = s[j - 1], s[j - 1] = t; }
+    extern void slow_pipeline_totals(uint64_t *pipes, uint64_t *ns);  // (slowframe.c)
+    static uint64_t last_pipes, last_pipe_ns;
+    uint64_t pipes, pipe_ns;
+    slow_pipeline_totals(&pipes, &pipe_ns);
+    double secs = (now - at) / 1e9;
+    int b0 = 0;
+    char b[96];
+    if (pipes != last_pipes)
+        b0 = snprintf(b, sizeof b, ", %llu pipeline%s built (%.0f ms)", (unsigned long long)(pipes - last_pipes),
+                      pipes - last_pipes == 1 ? "" : "s", (pipe_ns - last_pipe_ns) / 1e6);
+    LOG("[fps] %.1f fps (%llu frames in %.1f s), median %.1f, p95 %.1f, worst %.1f ms, %llu over 16.7%s: gpu %.1f, game cpu %.1f, "
+        "render cpu %.1f ms a frame%s\n", n / secs, (unsigned long long)n, secs, k ? s[k / 2] : 0.0,
+        k ? s[k * 95 / 100] : 0.0, k ? s[k - 1] : 0.0, (unsigned long long)over,
+        pace_target_30() ? " (target 30)" : pace_slow ? " (held at 30)" : gameplay ? "" : " (no gameplay)", gpu_ms, tc / 1e6,
+        rc / 1e6, b0 ? b : "");
+    at = now, n = over = 0, nf = 0, last_pipes = pipes, last_pipe_ns = pipe_ns;
+}
+
 void pace_frame(void) {
     spike_test();
     static int on = -1;
@@ -338,6 +426,8 @@ void pace_frame(void) {
     static bool try_back;     // (that was Dynamic's look for 60: a hold right after it keeps the backoff)
     static double gpu_back = -1;  // the GPU time per frame (gpu_avg) at that return (-1: not timed)
     static double avg;  // cost (ms at 60 fps), moving average (~20 frames)
+    static double period_avg;  // the period (ms), moving average over ~60 frames: what this machine's frame is
+    static int run_over;       // frames over in a row (the early hold, see PACE_FAST_HOLD)
     static uint64_t last_tcpu, last_rcpu;
     extern uint64_t rq_render_cpu_ns(void);  // rqueue.c: the render thread's CPU time so far (0: no render thread)
     uint64_t now = plat_now_ns(), w = g_blocked_ns, tcpu = plat_thread_cpu_ns(), rcpu = rq_render_cpu_ns();
@@ -355,7 +445,23 @@ void pace_frame(void) {
 #endif
     bool first = !last;
     last = now, last_wait = w, last_tcpu = tcpu, last_rcpu = rcpu;
-    if (game_other() && !first && getenv("LARECOMP_LOG_BUSY")) {  // (experimental) the game thread's busy / CPU time
+    // Time to playable: the first gameplay frame, from the process's first presented frame (the start screen is up from
+    // then, and what stands in front of the game - the shader preparation above all - runs there). The pipelines built
+    // before it and their time are slowframe.c's: this is the number that says what the preparation cost this run.
+    static uint64_t t_start;
+    static int playable;
+    if (first) t_start = now;
+    if (!playable && !first && pace_scene()) {
+        playable = 1;
+        extern void slow_pipeline_totals(uint64_t *pipes, uint64_t *ns);  // (slowframe.c)
+        uint64_t pipes, pipe_ns;
+        slow_pipeline_totals(&pipes, &pipe_ns);
+        LOG("[pace] first gameplay frame %.1f s after the first frame (%llu pipeline%s built in %.0f ms before it)\n",
+            (now - t_start) / 1e9, (unsigned long long)pipes, pipes == 1 ? "" : "s", pipe_ns / 1e6);
+    }
+    static int busy_log = -1;  // LARECOMP_LOG_BUSY (experimental): cached, getenv is a libc call on every frame
+    if (busy_log < 0) busy_log = getenv("LARECOMP_LOG_BUSY") != NULL;
+    if (game_other() && !first && busy_log) {  // (experimental) the game thread's busy / CPU time
         static double sb, mb, sc, mc;  // per frame, and the render thread's CPU time, over each 60 frames
         static double sr;
         static int nb;
@@ -369,20 +475,8 @@ void pace_frame(void) {
             sb = mb = sc = mc = sr = 0, nb = 0;
         }
     }
-    // Another game picks its 30 / 60 fps mode itself (pace_other_cadence waits out its present interval). LA's hold
-    // below would also make its timing counters read 20 ms a frame (pace_end_counter), and its way back to 60 needs
-    // LA's scenes: EoW was held at 30 from one heavy moment until the next restart (Zora Sea Village: 33 fps).
-    if (game_other()) {  // (no 30 fps hold, see above; Show advanced information still gets its numbers)
-        extern int64_t pace_gpu_ns(void);
-        static int64_t other_gpu = -1;
-        int64_t g = pace_gpu_ns();
-        double g_ms = g >= 0 && other_gpu >= 0 && g >= other_gpu ? (g - other_gpu) / 1e6 : -1;
-        other_gpu = g;
-        if (!first) hud_note(p, tc, rc, rcpu != 0, g_ms);
-        return;
-    }
-    // GPU time per frame (pace_gpu_ns: the backend's GPU timer, cumulative; -1 without one), moving average (~20 frames).
-    // (A frame's GPU time is read a few frames late and in bursts: the average smooths that.)
+    // The game's own GPU time per frame (pace_gpu_ns: the backend's GPU timer, cumulative; -1 without one), moving average
+    // (~20 frames). (A frame's GPU time is read a few frames late and in bursts: the average smooths that.)
     extern int64_t pace_gpu_ns(void);
     static int64_t last_gpu = -1;
     int64_t gpu = pace_gpu_ns();
@@ -391,6 +485,7 @@ void pace_frame(void) {
     static uint64_t scene;  // the scene clear / calm counted frames of (pace_scene; 0: none)
     static int gpu_said;    // (logged once per hold: the CPU had headroom but the GPU didn't)
     static int cpu_clear;   // gameplay frames in a row with clear headroom by CPU time alone
+    static uint64_t clear_at, cpu_clear_at, calm_at;  // (when each of those runs started)
     const char *reset = __atomic_exchange_n(&reset_what, (const char *)NULL, __ATOMIC_ACQ_REL);
     if (reset && on) {  // a user setting changed the GPU's load: the hold and the backoff start over (see above)
         LOG("[pace] %s setting changed: back-off cleared, trying 60\n", reset);
@@ -409,7 +504,16 @@ void pace_frame(void) {
         memset(recent, 0, sizeof recent);
         pace_hitch("a try at 60");
     }
-    if (first || p > 100000000ull) {  // (loading, a hitch: not a pace, and maybe a new scene)
+    // A frame over 100 ms is a stall (a load, a save, a hitch) - but only where the machine was near 60: on a machine
+    // whose frames are all 100 ms and more (the console at 8 fps) every frame is over 100 ms, and as a stall each one
+    // restarted the window: no count ever filled, nothing was held, and a 60 s overworld log had no [pace] line at all.
+    // A stall is now a frame far outside what the machine has been doing (4x its period) or any frame over 2 s.
+    double p_ms_avg = period_avg;  // (before this frame's period is folded in)
+    bool stall = !first && p_ms_avg > 0 &&
+                 (p / 1e6 > 4 * p_ms_avg || (p > 2000000000ull && p / 1e6 > 2 * p_ms_avg));
+    if (!first) period_avg = period_avg ? period_avg + (p / 1e6 - period_avg) * (stall ? 0.02 : 0.0167) : p / 1e6;
+    if (first || stall) {  // (loading, a hitch: not a pace, and maybe a new scene)
+        run_over = 0;
         clear = calm = cpu_clear = 0, scene = 0;
         if (!first) {
             static char why[32];
@@ -434,6 +538,7 @@ void pace_frame(void) {
     avg = avg ? avg + (cost - avg) * 0.05 : cost;
     if (gpu_ms >= 0) gpu_avg = gpu_avg >= 0 ? gpu_avg + ((gpu_ms < 100 ? gpu_ms : 100) - gpu_avg) * 0.05 : gpu_ms;
     if (!first) hud_note(p, tc, rc, rcpu != 0, gpu_ms);
+    if (!first) fps_log(p, tc, rc, gpu_ms, pace_scene() != 0);
     static int log = -1;  // LARECOMP_LOG_PACE=1: each frame's period, vsync wait and busy time
     if (log < 0) log = getenv("LARECOMP_LOG_PACE") != NULL;
     extern __thread uint64_t g_rq_wait_ns;  // rqueue.c: waits for the render thread (translation), counted as busy
@@ -462,6 +567,7 @@ void pace_frame(void) {
     // load or a menu shown late isn't slow motion).
     bool late = !pace_slow && !pace_target_30() && p >= 25000000ull && pace_scene();  // (target 30: 33 ms frames are the target's)
     int b = cost > 16.2, o = b || late;
+    run_over = o ? run_over + 1 : 0;
     stat_pace_over += o;
     // Over by CPU time (see "Resolution first"): the game thread's CPU time for the frame less its second world step in
     // the game's 30 fps mode (as `cost`), or the render thread's per frame
@@ -508,9 +614,9 @@ void pace_frame(void) {
     idx = (idx + 1) % 60;
     if (!on) return;  // (measured and counted all the same: LARECOMP_LOG_PACE, the stats)
     float med = median60(recent);
-    if (!pace_slow && back_at && backoff > 1 && now - back_at > 60000000000ull) {
+    if (!pace_slow && back_at && backoff > 1 && now - back_at > PACE_RESET_NS) {
         backoff = 1;
-        LOG("[pace] a minute at 60: headroom needed back to normal\n");
+        LOG("[pace] %.0f s at 60: headroom needed back to normal\n", PACE_RESET_NS / 1e9);
     }
     // Spread: frames over in each quarter of the window, oldest (idx) first - not one burst (see above).
     int quarters = 0;
@@ -538,11 +644,20 @@ void pace_frame(void) {
     if (!pace_slow && nover >= 12 && med >= 13.0f && quarters == 4 && !dyn_first) {
         pace_slow = true, calm = clear = cpu_clear = 0, gpu_said = 0;
         late_hold = nbusy < 12;
-        if (back_at && now - back_at < 20000000000ull && backoff < 16 && !try_back) backoff *= 2;  // (flickering: wait longer)
+        if (back_at && now - back_at < 20000000000ull && backoff < PACE_BACKOFF_MAX && !try_back) backoff *= 2;  // (flickering: wait longer)
         try_back = false;
         LOG("[pace] frames don't fit 60 fps (%d of the last 60 over 16.2 ms busy or shown late, %d by busy time, %d by CPU time, "
             "median %.1f): holding the game's 30 fps mode%s%s\n", nover, nbusy, ncpu, med,
             ncpu >= 12 ? " - the CPU's" : dyn == 1 ? " - dynamic resolution at its floor" : "", backoff > 1 ? " (backing off)" : "");
+    } else if (!pace_slow && fast_hold_wanted(med, run_over, dyn)) {
+        // A machine that can't get near 60 at all (see the constants): held without waiting for the window to fill - at
+        // 8 fps that is 7.4 s of 60 fps slow motion - and without the quarters rule (at 8 fps the window is the scene).
+        pace_slow = true, calm = clear = cpu_clear = 0, gpu_said = 0;
+        late_hold = nbusy < 12;
+        if (back_at && now - back_at < 20000000000ull && backoff < PACE_BACKOFF_MAX && !try_back) backoff *= 2;
+        try_back = false;
+        LOG("[pace] %d frames over in a row, median %.1f ms (over two frames' 16.7): holding the game's 30 fps mode early%s\n",
+            run_over, med, backoff > 1 ? ", backing off" : "");
     } else if (pace_slow) {
         float peak = 0;
         for (int i = 0; i < 60; i++) peak = recent[i] > peak ? recent[i] : peak;
@@ -557,9 +672,12 @@ void pace_frame(void) {
         bool gpu_fits = gpu_avg < (late_hold ? PACE_GPU_LATE_MS : PACE_GPU_MS);
         bool gpu_clear = gpu_fits && (backoff == 1 || (late_hold ? gpu_avg < PACE_GPU_LATE_BACKOFF_MS
                                                                  : gpu_back >= 0 && gpu_avg < gpu_back - PACE_GPU_BACKOFF_UNDER_MS));
-        int clear_n = 60 * (backoff < 4 ? backoff : 4);
+        // The ways back want a time of headroom - 2 s (clear) and 5 s (enough), times the backoff - and a floor of
+        // frames, so a machine that only just got there doesn't count it: they were frame counts (60, 150), which on a
+        // slow machine are 7.4 s and 18 s instead of 2 and 5 (the waits grew with how slow the machine was).
         cpu_clear = sc && avg < 11.0 && peak < 14.5f ? cpu_clear + 1 : 0;
-        if (cpu_clear == clear_n && !gpu_clear && !gpu_said++) {
+        if (cpu_clear == 1) cpu_clear_at = now;
+        if (cpu_clear >= PACE_CLEAR_MIN && now - cpu_clear_at >= wait_ns(PACE_CLEAR_NS, backoff, 4) && !gpu_clear && !gpu_said++) {
             char b[48] = "";
             if (gpu_fits && !late_hold && gpu_back >= 0) snprintf(b, sizeof b, " (%.1f before the failed return)", gpu_back);
             LOG("[pace] %d gameplay frames with clear CPU headroom (%.1f ms a frame at 60 on average), but the GPU takes %.1f ms "
@@ -567,14 +685,18 @@ void pace_frame(void) {
                 gpu_fits ? "backing off, waiting for enough headroom" : "staying at 30");
         }
         clear = gpu_clear && cpu_clear ? clear + 1 : 0;
+        if (clear == 1) clear_at = now;
         calm = sc && gpu_fits && med < 13.5f && nover <= 4 ? calm + 1 : 0;
-        if (clear >= clear_n || calm >= 150 * backoff) {
+        if (calm == 1) calm_at = now;
+        bool clear_ok = clear >= PACE_CLEAR_MIN && now - clear_at >= wait_ns(PACE_CLEAR_NS, backoff, 4);
+        bool calm_ok = calm >= PACE_ENOUGH_MIN && now - calm_at >= wait_ns(PACE_ENOUGH_NS, backoff, PACE_BACKOFF_MAX);
+        if (clear_ok || calm_ok) {
             char g[32];
             if (gpu_avg >= 0) snprintf(g, sizeof g, ", gpu %.1f ms", gpu_avg);
             else snprintf(g, sizeof g, ", gpu not timed");
-            LOG("[pace] %d frames with %s headroom on gameplay frames (%.1f ms a frame at 60 on average, median %.1f, at most "
-                "%.1f%s): back to the game's own choice\n", clear >= clear_n ? clear : calm, clear >= clear_n ? "clear" : "enough",
-                avg, med, peak, g);
+            LOG("[pace] %d frames, %.1f s with %s headroom on gameplay frames (%.1f ms a frame at 60 on average, median %.1f, at most "
+                "%.1f%s): back to the game's own choice\n", clear_ok ? clear : calm, (clear_ok ? now - clear_at : now - calm_at) / 1e9,
+                clear_ok ? "clear" : "enough", avg, med, peak, g);
             pace_slow = false, nover = nbusy = ncpu = 0, back_at = now, try_back = false, gpu_back = gpu_avg;
             memset(over, 0, sizeof over);
             memset(recent, 0, sizeof recent);
@@ -587,11 +709,13 @@ void pace_frame(void) {
 // main+0x346530) - and once at 30 it often stayed there: it goes back only after 12 frames under 1/60 s, and a GPU
 // that clocks down with the load reads slower at 30 (an iPad Pro M4 at 20-23 ms a frame there against 14.8 ms at 60;
 // a Mac at 5120x1440, 18.8 ms of GPU a frame at 30 against 13.7 ms at 60). That switch is off: the frame time it
-// calls slow (runtime/gen/patches.cpp, its three 1/60 s limits) is 1 s, so it always runs at 60. Slower machines have
-// the FPS rows (Resolution's, Dynamic resolution's FPS target); 30 (pace_target_30) puts every frame over the limit (0 s): the
-// game's own 30 fps mode, two world steps a frame, for as long as the target holds.
+// calls slow (runtime/gen/patches.cpp, its three 1/60 s limits) is 1 s, so it runs at 60 - except when the pacer holds
+// it (pace_slow) or the FPS row / Dynamic's target says 30, where every frame is over the limit (0 s): the game's own
+// 30 fps mode, two world steps a frame. Holding gave it its own way back to 60 before (the pacer's headroom rules,
+// with the pace.c scene), which is what a console that can't reach 60 needs: at 8 fps the 30 mode doubles the world's
+// speed (one step a frame at 60 is 1/7 of real time; two at 30 is 1/4).
 uint32_t rt_other_fps_limit(void) {
-    return pace_target_30() ? 0u /* 0.0 */ : 0x3f800000u /* 1.0 */;  // (Resolution's FPS row or Dynamic's target)
+    return pace_target_30() || pace_slow ? 0u /* 0.0 */ : 0x3f800000u /* 1.0 */;  // (Resolution's FPS row, Dynamic's target, the hold)
 }
 
 uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *entry, uint64_t value) {

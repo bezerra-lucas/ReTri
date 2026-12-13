@@ -55,7 +55,12 @@ The game draws through NVN, the Switch's GPU API, with shaders compiled for the 
    Language or GLSL for Vulkan. It's the most delicate part of the renderer: most GPU-specific bugs end up here.
 5. **Shader preparation** (`runtime/nvn/shader_prep.c`): on first launch the game's shader variants are found in
    the player's files, translated and built into pipelines before play, so there are no compile hitches later. Only a
-   list of variant records ships (`shader_variants.txt`), never shader code.
+   list of variant records ships (`shader_variants.txt`), never shader code. A complete run writes a seal
+   (`cache/shader_prep.done`); later starts check it and the cached SPIR-V and skip the tour, so a start takes a
+   moment instead of minutes (invalidated by a game update, a new build or translator, and a cleared cache).
+   On PS4 the package carries a cache from a real console run (`/app0/assets/shadercache`, staged by `ps4/build.sh`):
+   the first start of a package version copies it into `/data/retri/cache` and seals it, so the device only prepares
+   shaders the package lacks.
 6. **Output** (`output_scale.c`, `pace.c`): resolution and dynamic resolution, the upscalers (MetalFX on Mac,
    AMD FSR 1 on Windows and Linux), SMAA, and frame pacing, including the game's own drop to 30 fps when frames
    don't fit 60. Frame Generation (`interp.c`, off by default) adds images between the game's frames.

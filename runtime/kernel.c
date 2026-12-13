@@ -190,6 +190,7 @@ void rt_unwind_point(void) {
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
+    plat_thread_default_core();
     plat_thread_guest(t->prio);
     if (t->is_main) plat_thread_perf_core(PLAT_PERF_GAME);  // (the game's frame runs here)
     crash_handler_install();
@@ -228,7 +229,7 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
 // Guest recursion runs on the host stack, so give every guest thread a lot of it. The game runs ~40 threads at once;
 // on iOS that much address space doesn't fit next to the guest window (the kernel's own reserves leave only a few
 // gaps, see runtime/rt.h), and pthread_create starts failing with EAGAIN. 16 MB is far more than the game ever uses.
-#if PLAT_IOS
+#if PLAT_IOS || defined(__ORBIS__)
 #define GUEST_HOST_STACK (16ull << 20)
 #else
 #define GUEST_HOST_STACK (256ull << 20)
@@ -670,9 +671,16 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             LOG("[kernel] heap %#llx -> %#llx bytes, touched in %llu ms\n", (unsigned long long)heap_size,
                 (unsigned long long)size, (unsigned long long)((plat_now_ns() - t0) / 1000000));
         }
+#ifdef __ORBIS__
+        uint64_t heap_start = plat_now_ns();
+#endif
         heap_size = size;
         region_remove(HEAP_BASE);
         if (size) region_add(HEAP_BASE, size, 5, 3);
+#ifdef __ORBIS__
+        LOG("[boot] SetHeapSize %llu MiB in %.0f ms\n", (unsigned long long)(size >> 20),
+            (plat_now_ns() - heap_start) / 1e6);
+#endif
         x[0] = R_OK;
         x[1] = HEAP_BASE;
         break;
@@ -852,7 +860,11 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 3: v = ALIAS_SIZE; break;
         case 4: v = HEAP_BASE; break;
         case 5: v = HEAP_MAX; break;
+#ifdef __ORBIS__
+        case 6: case 21: v = 0x7E000000ull; break;  // ~2.0 GB app memory budget on PS4
+#else
         case 6: case 21: v = 0xCD500000ull; break;  // application memory (3.2 GB, as on hardware)
+#endif
         case 7: case 22: v = heap_size + 0x4000000; break;
         case 8: v = 0; break;
         case 9: v = 0; break;

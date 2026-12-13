@@ -190,6 +190,8 @@ static void default_home(char *root, size_t n) {
     if (xdg && *xdg == '/') snprintf(root, n, "%s/retri", xdg);
     else snprintf(root, n, "%s/.local/share/retri", home && *home ? home : "/tmp");
     adopt_old(root, "eowrecomp");
+#elif defined(__ORBIS__)
+    snprintf(root, n, "/data/retri");
 #elif PLAT_IOS
     snprintf(root, n, "%s", plat_ios_documents());  // (the app's folder in Files; the pointer file lives there too)
 #else

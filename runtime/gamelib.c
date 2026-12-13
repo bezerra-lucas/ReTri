@@ -54,6 +54,22 @@ static int candidates(const char *game_dir, char out[3][1100]) {
     return n;
 }
 
+#ifdef __ORBIS__
+extern const GameLibTables *lasgame_tables(void);
+extern void lasgame_set_guest_base(uint64_t base);
+bool gamelib_present(const char *game_dir) { (void)game_dir; return true; }
+bool gamelib_load(const char *game_dir, char *why, size_t why_size) {
+    (void)game_dir; (void)why; (void)why_size;
+    if (!g_tables) {
+        g_tables = lasgame_tables();
+        lasgame_set_guest_base(GUEST_LO);
+        LOG("[gamelib] static PS4 game library (%llu + %llu functions)\n",
+            (unsigned long long)*g_tables->main_count, (unsigned long long)*g_tables->sdk_count);
+    }
+    return g_tables != NULL;
+}
+const GameLibTables *gamelib_tables(void) { return g_tables; }
+#else
 bool gamelib_present(const char *game_dir) {
     if (g_tables) return true;
     char want[GAMELIB_FULL_ID_SIZE];
@@ -183,3 +199,5 @@ bool gamelib_load(const char *game_dir, char *why, size_t why_size) {
 }
 
 const GameLibTables *gamelib_tables(void) { return g_tables; }
+
+#endif

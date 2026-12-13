@@ -9,6 +9,8 @@
 #include "platform/win_compat.h"
 #elif defined(__linux__) && !defined(__ANDROID__)  // (Bionic has strlcpy and arc4random)
 #include "platform/linux_compat.h"
+#elif defined(__ORBIS__)
+#include "platform/orbis_compat.h"
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -33,7 +35,7 @@
 // LARECOMP_IOSEXPORT: the iOS export is in this app (runtime/iosexport.c, the Makefile's IOSEXPORT: the desktops
 // unless told otherwise; never the iOS app).
 #ifndef LARECOMP_IOSEXPORT
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__ORBIS__)
 #define LARECOMP_IOSEXPORT 0
 #else
 #define LARECOMP_IOSEXPORT (!PLAT_IOS)
@@ -77,6 +79,8 @@ void plat_os_write_end(void);
 static inline void plat_os_write(uint64_t addr, uint64_t size) { (void)addr, (void)size; }
 static inline void plat_os_write_begin(uint64_t addr, uint64_t size) { (void)addr, (void)size; }
 static inline void plat_os_write_end(void) {}
+static inline void plat_write_tracking_off(const char *why) { (void)why; }
+static inline void plat_soft_write_tracking(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
 #endif
 // CPU data cache maintenance for memory a GPU reads or writes without snooping the CPU's caches (aarch64 Linux, where
 // EL0 may use DC CVAC / DC CIVAC; elsewhere nothing). Clean: what the CPU wrote reaches memory. Clean + invalidate:
@@ -112,16 +116,16 @@ uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (use
 uint64_t plat_mem_used_bytes(void);  // this process's memory in use (0: unknown; Show advanced information)
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets); on Linux with big and little cores (arm64
-// big.LITTLE, Intel hybrid), its affinity limited to the big ones. LARECOMP_PCORE=0: off. Elsewhere a no-op.
+// big.LITTLE, Intel hybrid), its affinity limited to the big ones. PS4 reserves separate cores for the guest frame and Vulkan recorder.
+// LARECOMP_PCORE=0: off. Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
 void plat_thread_perf_core(int role);
 #else
 static inline void plat_thread_perf_core(int role) { (void)role; }
 #endif
-// The calling thread on all of the process's cores again (Linux: a thread inherits its creator's affinity, so threads
-// started by a critical thread would otherwise stay on the big cores too). Elsewhere a no-op.
-#ifdef __linux__
+// Return a worker thread to the general CPU set on Linux and PS4. Elsewhere a no-op.
+#if defined(__linux__) || defined(__ORBIS__)
 void plat_thread_default_core(void);
 #else
 static inline void plat_thread_default_core(void) {}
@@ -149,7 +153,7 @@ typedef struct {
 void plat_system_info(PlatSysInfo *si);
 bool plat_exe_path(char *buf, size_t size);
 void plat_exec(char *const argv[]);  // replace the process (NULL = same command line); returns only on failure
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
 void plat_terminate(void);  // end the process now, skipping DLL teardown (exit status 0)
 void plat_terminate_code(int code);  // the same with that exit status (--prepare, --list-settings: runtime/main.c)
 #endif

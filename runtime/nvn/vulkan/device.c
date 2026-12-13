@@ -15,6 +15,7 @@
 #include "../../ui/menu.h"
 #include "../rqueue.h"
 #include "vk.h"
+#include "../recolour.h"
 #include "../../platform.h"
 #include "record.h"
 #include "../output_scale.h"
@@ -106,6 +107,12 @@ static bool lazy_heap_predicted(bool budget_ext, bool *probe) {
     const char *e = getenv("LARECOMP_VK_GMEM_LAZY");
     if (e) return atoi(e) != 0;
     if (getenv("LARECOMP_VK_NO_GMEM")) return false;
+#if defined(__ORBIS__)
+    // PS4 (RADV over the kit's GNM backend): a single whole-heap import of HEAP_MAX is refused by amdgpu_bo
+    // (the device-local budget is 2048 MB), and a failed import leaves every shader global read at zero
+    // (black screen). Chunks, imported on demand, stay inside it.
+    return true;
+#endif
     uint64_t lim = g_vk.props.limits.maxStorageBufferRange;
     if (lim && lim < HEAP_MAX) return true;  // (UHD 770 main pass: lazy 8.4 ms, 512 MB windows 8.5)
 #ifdef _WIN32
@@ -114,7 +121,7 @@ static bool lazy_heap_predicted(bool budget_ext, bool *probe) {
     if (g_vk.props.vendorID == 0x1002 && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
         return true;
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
     // RADV / PanVK with the dma-buf heap (exec.c guest_heap_dmabuf): no import at all, so whole_import_fits doesn't apply; any
     // cached host-visible memory type will do, as there (a heap's reported size is only the driver's split: a ROG Ally
     // has 3305 MB for 3328, and the allocation works). Lazy chunks over it would never be imported: every shader access
@@ -158,7 +165,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
 static bool validating;  // the validation layer is on (validation_exit)
 static void create_instance(void) {
 #ifdef __ANDROID__
-    vk_android_load();  // (the player's driver package, or the system's: android_driver.c)
+    vk_android_load();
+#elif defined(__ORBIS__)
+    extern void *ps4kit_vk_get_instance_proc_addr(void);
+    volkInitializeCustom((PFN_vkGetInstanceProcAddr)ps4kit_vk_get_instance_proc_addr());  // (the player's driver package, or the system's: android_driver.c)
 #endif
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
@@ -189,7 +199,7 @@ static void create_instance(void) {
     }
     validating = validate;
     if (r != VK_SUCCESS) FATAL("vkCreateInstance: %d (is a Vulkan 1.3 driver installed?)\n", r);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__ORBIS__)
     volkLoadInstance(g_vk.inst);
 #endif
     if (validate) {
@@ -254,17 +264,27 @@ static void pick_device(void) {
     free(qp);
     if (g_vk.qfam == UINT32_MAX) FATAL("no graphics+present queue\n");
     LOG("[vk] using %s\n", g_vk.props.deviceName);
+    // (settings_resolve_defaults: the PS4 is an APU but is told "not integrated" for the image defaults' sake - its
+    // 1x is the console's native 1080p, not a laptop integrated GPU's 720 lines. See runtime/settings.c.)
     settings_resolve_defaults(g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     // On by default on integrated GPUs only: lean usage and the SMAA stencil measured faster on an Intel UHD 770 and
     // slightly slower on an RTX 3080 Ti; skipping the per-frame target clears saved 3.7 ms on the UHD 770 (2x) with
     // identical images. LARECOMP_VK_LEAN_USAGE / LARECOMP_VK_SMAA_STENCIL / LARECOMP_NO_FRAME_CLEAR =0 / =1 override.
     bool igpu = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    bool lean = igpu;
+#if defined(__ORBIS__)
+    // The PS4 (Jaguar + GCN 1.1) is bandwidth-bound and its 1080p window is filled whole by the present pass (16:9,
+    // never bars), so all three apply and none changes the image: view-format lists save the driver's mutable-format
+    // copies, the SMAA stencil keeps SMAA's weights pass to edge pixels (the step up from the default FXAA), and the clears are
+    // redundant under a full-window draw. Meant for the console regardless of the device type RADV reports.
+    lean = true;
+#endif
     const char *e = getenv("LARECOMP_VK_LEAN_USAGE");
-    g_vk.lean_usage = e && *e ? atoi(e) != 0 : igpu;
+    g_vk.lean_usage = e && *e ? atoi(e) != 0 : lean;
     e = getenv("LARECOMP_VK_SMAA_STENCIL");
-    g_vk.smaa_stencil = e && *e ? atoi(e) != 0 : igpu;
+    g_vk.smaa_stencil = e && *e ? atoi(e) != 0 : lean;
     e = getenv("LARECOMP_NO_FRAME_CLEAR");
-    g_vk.no_frame_clear = e && *e ? atoi(e) != 0 : igpu;
+    g_vk.no_frame_clear = e && *e ? atoi(e) != 0 : lean;
     LOG("[vk] lean usage %s, SMAA stencil %s, per-frame target clears %s (%s GPU)\n", g_vk.lean_usage ? "on" : "off",
         g_vk.smaa_stencil ? "on" : "off", g_vk.no_frame_clear ? "off" : "on", igpu ? "integrated" : "not an integrated");
 }
@@ -309,6 +329,10 @@ void vk_device_fault_report(void) {
 // (issue #45: out of device memory on a 6 GB GTX 1060 - our own use, or other programs'?).
 void vk_log_memory(const char *why) {
     if (!g_vk.vma) return;
+#ifdef __ORBIS__
+    extern void plat_ps4_log_memory(const char *why);
+    plat_ps4_log_memory(why);
+#endif
     const VkPhysicalDeviceMemoryProperties *mp;
     vmaGetMemoryProperties(g_vk.vma, &mp);
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
@@ -667,7 +691,7 @@ static void create_device(void) {
 #ifdef VK_KHR_pipeline_binary
     bool pbin_ext = has_ext(ep, ne, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
     // the guest heap as driver memory mapped at HEAP_BASE (exec.c backend_guest_heap_prepare)
     g_vk.dmabuf = has_ext(ep, ne, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
                   has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
@@ -689,7 +713,7 @@ static void create_device(void) {
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceVulkan12Features have12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12};
-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
+#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT have_placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     if (placed_ext) have12.pNext = &have_placed;
 #endif
@@ -855,7 +879,7 @@ static void create_device(void) {
 #else
     if (getenv("LARECOMP_VK_GPL_PROBE") && atoi(getenv("LARECOMP_VK_GPL_PROBE"))) LOG("[gpl] probe: this build's Vulkan headers have no graphics pipeline library; skipped\n");
 #endif
-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
+#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
     have12.pNext = NULL;
     g_vk.map_placed = placed_ext && have_placed.memoryMapPlaced;
     g_vk.unmap_reserve = g_vk.map_placed && have_placed.memoryUnmapReserve;
@@ -892,7 +916,7 @@ static void create_device(void) {
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE,
                                            .pNext = &f11};
     VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = fault ? (void *)&ff : (void *)&f11};
-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
+#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,
                                                          .memoryMapPlaced = VK_TRUE, .memoryUnmapReserve = g_vk.unmap_reserve,
                                                          .pNext = f.pNext};
@@ -958,7 +982,7 @@ static void create_device(void) {
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__ORBIS__)
     volkLoadDevice(g_vk.dev);
 #endif
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
@@ -972,7 +996,7 @@ static void create_device(void) {
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .flags = budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__ORBIS__)
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from what volk loaded)
 #endif
@@ -1522,7 +1546,40 @@ void vk_frame_end(const char *shot_path) {
     }
 }
 
+#ifdef __ORBIS__
+// The PS4 SDL shim has no PNG encoder. PPM stays readable with just stdio.
+static bool ps4_save_ppm(const char *path, const uint8_t *rgba, uint32_t width, uint32_t height) {
+    uint8_t *row = malloc((size_t)width * 3);
+    if (!row) return false;
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        free(row);
+        return false;
+    }
+
+    bool ok = fprintf(file, "P6\n%u %u\n255\n", width, height) > 0;
+    for (uint32_t y = 0; ok && y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x)
+            memcpy(row + (size_t)x * 3, rgba + (size_t)x * 4, 3);
+        ok = fwrite(row, 3, width, file) == width;
+        rgba += (size_t)width * 4;
+    }
+    if (fclose(file) != 0) ok = false;
+    if (!ok) unlink(path);
+    free(row);
+    return ok;
+}
+#endif
+
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
+#ifdef __ORBIS__
+    const char *extension = strrchr(path, '.');
+    if (extension && !strcmp(extension, ".ppm")) {
+        if (ps4_save_ppm(path, rgba, w, h)) LOG("[vk] saved %s (%ux%u)\n", path, w, h);
+        else LOG("[vk] saving %s failed\n", path);
+        return;
+    }
+#endif
     SDL_Surface *s = SDL_CreateSurfaceFrom((int)w, (int)h, SDL_PIXELFORMAT_ABGR8888, (void *)rgba, (int)w * 4);
     if (!s || !SDL_SavePNG(s, path)) LOG("[vk] saving %s failed: %s\n", path, SDL_GetError());
     else LOG("[vk] saved %s (%ux%u)\n", path, w, h);
@@ -1786,6 +1843,9 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
 // The GPU side of a present (the render thread when it's on, rqueue.c): the present pass, the overlay, shots.
 // frame: the number of this present (the game thread's frame when it was queued).
 void backend_present_now(NvnTexture *t, uint64_t frame) {
+#ifdef __ORBIS__
+    if (frame % 30 == 0) recolour_ps4_request();
+#endif
     if (pp_on < 0) pp_on = getenv("LARECOMP_VK_PROF") != NULL;
     if (pp_on) pp_t = SDL_GetTicksNS();
     TexBackend *b = vk_tex(t, true);
@@ -1897,7 +1957,19 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         ip_space();
         // LARECOMP_SHOT_PATH: where (tools/shot.sh: each SHOT_ID run its own, as metal.m; default build/window.png)
         const char *win_path = getenv("LARECOMP_SHOT_PATH") ? getenv("LARECOMP_SHOT_PATH") : "build/window.png";
-        vk_frame_end(shot ? win_path : req[0] ? req : NULL);
+        const char *shot_path = shot ? win_path : req[0] ? req : NULL;
+#ifdef __ORBIS__
+        // Capture both sides of the present pass on request, even when the TV is black.
+        const bool capture = !shot_path && frame % 60 == 0 && unlink("/data/retri/capture.request") == 0;
+        if (capture) {
+            LOG("[vk] capturing game and window at frame %llu\n", (unsigned long long)frame);
+            shot_path = "/data/retri/capture-window.ppm";
+        }
+#endif
+        vk_frame_end(shot_path);
+#ifdef __ORBIS__
+        if (capture) renderer_save_texture_tex(b, "/data/retri/capture-game.ppm");
+#endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) exit_after_shot();
     } else {
         renderer_submit();
@@ -1984,7 +2056,14 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         last_fps_time = now;
     }
     static double mem_at = 60.0;  // (memory in steady state: a minute in, then every 10 minutes)
-    if (now >= mem_at) { vk_log_memory("playing"); mem_at = now + 600.0; }
+    if (now >= mem_at) {
+        vk_log_memory("playing");
+#ifdef __ORBIS__
+        mem_at = now + 30.0;
+#else
+        mem_at = now + 600.0;
+#endif
+    }
 }
 
 // The game thread's side of a present: the frame counters and the per-frame hooks (input, pacing, test hooks).
@@ -2060,7 +2139,7 @@ static _Noreturn void validation_exit(void) {
     LOG("[vk] validation run: ending without GPU teardown\n");
     fflush(stdout);
     fflush(stderr);
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
     plat_terminate();
 #endif
     _Exit(0);
@@ -2107,7 +2186,7 @@ static void quick_exit_handler(void) {
     if (validating) validation_exit();
     fflush(stdout);
     fflush(stderr);
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
     plat_terminate();
 #endif
 }

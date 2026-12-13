@@ -28,6 +28,11 @@ typedef struct {
 
 // Which recolour texture `t` is (its index), or -1. total = the texture's size in memory.
 int recolour_identify(const NvnTexture *t, uint64_t total);
+#ifdef __ORBIS__
+// The Vulkan thread requests the optional index when cosmetics are in use.
+void recolour_ps4_request(void);
+bool recolour_ps4_ready(void);
+#endif
 // The name of recolour texture `id` (texpatch id), or NULL (test logs)
 const char *recolour_name(int id);
 // The class of texpatch id `id` (0: not a recolour texture)

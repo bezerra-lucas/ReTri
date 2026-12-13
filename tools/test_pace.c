@@ -32,6 +32,10 @@ int game_in_play(void) { return 1; }
 bool world_on_screen(void) { return true; }
 const char *game_level_name(void) { return "Field"; }
 const char *game_other(void) { return NULL; }  // (LA's pacing: runtime/game_addresses.c)
+// (another game's play / level: only reached with game_other, but the link needs them - pace.c pace_scene, slowframe.c)
+int warp_other_in_play(void) { return 1; }
+const char *warp_other_current_level(void) { return "Field"; }
+void slow_pipeline_totals(uint64_t *pipes, uint64_t *ns) { *pipes = 0, *ns = 0; }  // (slowframe.c)
 int g_nvn_present_interval = 1;  // (pace_other_cadence: runtime/nvn/objects.c)
 uint64_t game_camera_zone(void) { return zone; }
 void slow_frame_present(uint64_t now, uint64_t gcpu) { (void)now, (void)gcpu; }

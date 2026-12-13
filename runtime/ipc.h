@@ -78,7 +78,7 @@ void ipc_return_object(IpcResp *resp, Service *s);
 typedef struct { const char *name; ServiceHandler handler; } ServiceDef;
 #ifdef __APPLE__
 #define SERVICE_SECTION "__DATA,__services"
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__ORBIS__)
 #define SERVICE_SECTION "services"
 #else
 #define SERVICE_SECTION ".svc$m"  // between the .svc$a / .svc$z markers in runtime/ipc.c

@@ -1,5 +1,6 @@
 // Shader variant records, the recorder and first-visit counts (see shader_prep.h).
 #include "../game_addresses.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "nvn.h"
 #include "shader_prep.h"
@@ -502,6 +504,352 @@ bool shader_cache_write(const char *path, const void *data, size_t n) {
 
 void shader_cache_tag_write(const char *tag_path, const char *tag) { shader_cache_write(tag_path, tag, strlen(tag)); }
 
+// ------------------------------------------------------------------ the preparation seal
+// cache/shader_prep.done: written by a complete tour, proof that every variant of the list was translated and built
+// for these exact inputs. A later start stats the SPIR-V files listed in it and skips the tour entirely. Header:
+//   recomp shader prep seal 1
+//   game <main build id, main size, game>          (another game file set: invalid)
+//   tag <build, translator, cache version, list>   (another build / translator / list: invalid)
+//   list <hash of the exact list text>
+//   pkg <package cache version>                    (another package: invalid)
+//   pcache <cache/vk_pipelines.bin.tag's text>     (another build / GPU / driver: invalid)
+// then one "spv <name>" per SPIR-V file the tour produced. Written only after renderer_prepare_end (the pipeline cache
+// saved), only by a run that ended on its own, and by the copy of a package's own cache. LARECOMP_SHADER_PREP_FULL=1
+// or LARECOMP_RECORD_KEYS force the tour (A/B measurement, recording).
+#define SEAL_FILE "cache/shader_prep.done"
+#define SEAL_MAGIC "recomp shader prep seal 1"
+#define SEAL_SPV_DIR "cache/spirv"
+#ifdef __APPLE__
+#define SEAL_PCACHE "cache/shaders.metalarchive"  // (the Metal binary archive: the Vulkan file isn't there)
+#define SEAL_PCACHE_TAG SEAL_PCACHE ".tag"
+#else
+#define SEAL_PCACHE "cache/vk_pipelines.bin"
+#define SEAL_PCACHE_TAG "cache/vk_pipelines.bin.tag"
+#endif
+#define SEAL_SEEN "cache/shader_seen.txt"
+#define SEAL_MAX (8u << 20)
+
+// The cache the package itself carries (PS4: files staged into /app0, see ps4/build.sh), and its version file. The
+// copy is used once per package version, in place of the first tour (pkg_cache_bootstrap).
+#define PKG_CACHE "/app0/assets/shadercache"
+#define PKG_VERSION PKG_CACHE "/version.txt"
+
+typedef struct {
+    char *game, *tag, *pcache;
+    uint64_t list;
+    uint64_t pkg;  // the package's cache version (0: no package, or none yet)
+    uint64_t seen_len, seen_hash;  // the player's list as the tour covered it (appended records are new work)
+    bool has_seen, has_pkg;
+    char **spv;
+    size_t nspv;
+} Seal;
+
+static void seal_free(Seal *s) {
+    free(s->game), free(s->tag), free(s->pcache);
+    for (size_t i = 0; i < s->nspv; i++) free(s->spv[i]);
+    free(s->spv);
+    memset(s, 0, sizeof *s);
+}
+
+static char *seal_read_all(void) {
+    FILE *f = fopen(SEAL_FILE, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *d = n > 0 && n < (long)SEAL_MAX ? malloc((size_t)n + 1) : NULL;
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
+    if (d) d[n] = 0;
+    fclose(f);
+    return d;
+}
+
+// The next line of a seal buffer, NUL-terminated and stripped of \r (NULL: the end)
+static char *seal_line(char **p) {
+    if (!*p) return NULL;
+    char *s = *p;
+    char *e = strchr(s, '\n');
+    if (e) *e = 0, *p = e + 1;
+    else *p = NULL;
+    size_t l = strlen(s);
+    if (l && s[l - 1] == '\r') s[--l] = 0;
+    return s;
+}
+
+static bool spv_name_ok(const char *n) {
+    if (strlen(n) != 20 || strcmp(n + 16, ".spv")) return false;
+    for (int i = 0; i < 16; i++)
+        if (!isxdigit((unsigned char)n[i])) return false;
+    return true;
+}
+
+// The game files as one id: the main module's NSO header build ID and size (another game version has another; the
+// header is 8 bytes at 0x40, the same bytes the launcher's version check reads)
+static void seal_game_key(const char *romfs, char *out, size_t n) {
+    char p[1100];
+    snprintf(p, sizeof p, "%s/../exefs/main", romfs);
+    unsigned char id[8] = {0};
+    long sz = 0;
+    FILE *f = fopen(p, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        sz = ftell(f);
+        fseek(f, 0x40, SEEK_SET);
+        if (fread(id, 1, sizeof id, f) != sizeof id) memset(id, 0, sizeof id);
+        fclose(f);
+    }
+    char hex[17] = "";
+    for (int i = 0; i < 8; i++) snprintf(hex + 2 * i, 3, "%02x", id[i]);
+    snprintf(out, n, "%s %ld %s", game_other() ? "other" : "main", sz, hex);
+}
+
+static void seal_tag(char *out, size_t n, const char *src) {
+    snprintf(out, n, "%s translator %s cache %d list %s", larecomp_version(), SHADER_TRANSLATOR_ID, SHADER_CACHE_VERSION, src);
+}
+
+static bool read_small(const char *path, char *out, size_t n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t got = fread(out, 1, n - 1, f);
+    fclose(f);
+    while (got && (out[got - 1] == '\n' || out[got - 1] == '\r')) got--;
+    out[got] = 0;
+    return got > 0;
+}
+
+static char *read_text(const char *path, size_t *n);
+static double ms_now(void);
+
+// The package's cache version, hashed ("0": no packaged cache). A new package gets a new version file: another seal.
+static uint64_t seal_pkg_id(void) {
+#ifdef __ORBIS__
+    size_t n = 0;
+    char *t = read_text(PKG_VERSION, &n);
+    if (t) {
+        uint64_t h = n ? shader_code_hash((const uint8_t *)t, n) : 0;
+        free(t);
+        return h ? h : 1;
+    }
+#endif
+    return 0;
+}
+
+// NULL: the seal is for these inputs and the pipeline cache. Else: why not (static text for the log). *missing: the
+// sealed SPIR-V files gone now (a valid seal is still fast: those translate at first use, as any unlisted shader).
+static const char *seal_check(const char *romfs, const char *src, uint64_t list_hash, Seal *s, size_t *missing) {
+    *missing = 0;
+    memset(s, 0, sizeof *s);
+    char *d = seal_read_all();
+    if (!d) return "no seal";
+    const char *why = NULL;
+    char *p = d, *line;
+    if (!(line = seal_line(&p)) || strcmp(line, SEAL_MAGIC)) { why = "seal version"; goto out; }
+    while ((line = seal_line(&p))) {
+        if (!*line) continue;
+        if (!strncmp(line, "spv ", 4)) {
+            if (!spv_name_ok(line + 4)) continue;
+            s->spv = realloc(s->spv, (s->nspv + 1) * sizeof *s->spv);
+            s->spv[s->nspv++] = strdup(line + 4);
+        } else if (!strncmp(line, "game ", 5)) s->game = strdup(line + 5);
+        else if (!strncmp(line, "tag ", 4)) s->tag = strdup(line + 4);
+        else if (!strncmp(line, "list ", 5)) s->list = strtoull(line + 5, NULL, 16);
+        else if (!strncmp(line, "pkg ", 4)) {
+            unsigned long long p;
+            if (sscanf(line + 4, "%llx", &p) == 1) s->pkg = p, s->has_pkg = true;
+        } else if (!strncmp(line, "seen ", 5)) {
+            unsigned long long sl, sh;
+            if (sscanf(line + 5, "%llu %llx", &sl, &sh) == 2) s->seen_len = sl, s->seen_hash = sh, s->has_seen = true;
+        } else if (!strncmp(line, "pcache ", 7)) s->pcache = strdup(line + 7);
+    }
+    if (!s->game || !s->tag || !s->pcache || !s->list || !s->has_seen || !s->has_pkg) { why = "seal truncated"; goto out; }
+    char key[256], tag[256];
+    seal_game_key(romfs, key, sizeof key);
+    seal_tag(tag, sizeof tag, src);
+    if (strcmp(s->game, key)) { why = "game files changed"; goto out; }
+    if (strcmp(s->tag, tag)) { why = "build or translator changed"; goto out; }
+    if (s->list != list_hash) { why = "shader list changed"; goto out; }
+    if (s->pkg != seal_pkg_id()) { why = "package changed"; goto out; }
+    struct stat sb;
+    if (stat(SEAL_PCACHE, &sb) || sb.st_size <= 0) { why = "no pipeline cache"; goto out; }
+    char pt[1024];
+    if (!read_small(SEAL_PCACHE_TAG, pt, sizeof pt)) { why = "no pipeline cache tag"; goto out; }
+    if (strcmp(pt, s->pcache)) { why = "pipeline cache from another build or GPU"; goto out; }
+    if (!s->nspv) { why = "seal lists no SPIR-V"; goto out; }
+    char path[64];
+    for (size_t i = 0; i < s->nspv; i++) {
+        snprintf(path, sizeof path, SEAL_SPV_DIR "/%s", s->spv[i]);
+        if (stat(path, &sb) || sb.st_size < 20) (*missing)++;  // (the SPIR-V header, at least)
+    }
+    // A few gone: leave them to first use. A cleared / mostly gone cache: tour again (the sets are a function of the
+    // list, so the tour refills them and seals once, instead of every first use translating for good)
+    if (*missing && *missing * 4 > s->nspv) why = "SPIR-V cache mostly gone";
+out:
+    free(d);
+    return why;
+}
+
+static int str_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static char *read_text(const char *path, size_t *n) {
+    *n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *d = sz >= 0 && sz < (long)SEAL_MAX ? malloc((size_t)sz + 1) : NULL;
+    if (d && sz > 0 && fread(d, 1, (size_t)sz, f) != (size_t)sz) { free(d); d = NULL; }
+    fclose(f);
+    if (d) d[sz] = 0, *n = (size_t)sz;
+    return d;
+}
+
+// The SPIR-V cache's files, sorted (NULL: none)
+static char **spv_dir(size_t *n) {
+    *n = 0;
+    DIR *d = opendir(SEAL_SPV_DIR);
+    if (!d) return NULL;
+    char **v = NULL;
+    size_t cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!spv_name_ok(e->d_name)) continue;
+        if (*n == cap) v = realloc(v, (cap = cap ? cap * 2 : 512) * sizeof *v);
+        v[(*n)++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (*n) qsort(v, *n, sizeof *v, str_cmp);
+    return v;
+}
+
+// After a complete tour: the seal for the next start (false: not written, the log says why - never fatal). The seen
+// list is covered up to cover bytes (rewritten: the file was pruned and all of it was prepared); anything appended
+// since is left for the next start.
+static bool seal_write(const char *romfs, const char *src, uint64_t list_hash, size_t cover, bool rewritten) {
+    char key[256], tag[256], pt[1024];
+    seal_game_key(romfs, key, sizeof key);
+    seal_tag(tag, sizeof tag, src);
+    bool have = read_small(SEAL_PCACHE_TAG, pt, sizeof pt);
+#ifdef __APPLE__  // (the archive is saved off the preparation thread: give it a moment)
+    for (int i = 0; i < 60 && !have; i++) {
+        struct timespec ts = {0, 50000000};
+        nanosleep(&ts, NULL);
+        have = read_small(SEAL_PCACHE_TAG, pt, sizeof pt);
+    }
+#endif
+    if (!have) {
+        LOG("[shader] seal: not written (no pipeline cache tag)\n");
+        return false;
+    }
+    size_t sn = 0;
+    char *st = shader_seen_on() ? read_text(SEAL_SEEN, &sn) : NULL;  // (the player's list the tour covered)
+    if (st && !rewritten && sn > cover) sn = cover;                   // (appended while the tour ran: not covered)
+    uint64_t shash = sn ? shader_code_hash((const uint8_t *)st, sn) : 0;
+    free(st);
+    size_t np;
+    char **spv = spv_dir(&np);
+    if (!np) {
+        LOG("[shader] seal: not written (no SPIR-V in %s)\n", SEAL_SPV_DIR);
+        free(spv);
+        return false;
+    }
+    size_t cap = 1024 + np * 32, o;
+    char *b = malloc(cap);
+    o = (size_t)snprintf(b, cap, SEAL_MAGIC "\ngame %s\ntag %s\nlist %016llx\npkg %016llx\nseen %llu %016llx\npcache %s\n",
+                         key, tag, (unsigned long long)list_hash, (unsigned long long)seal_pkg_id(),
+                         (unsigned long long)sn, (unsigned long long)shash, pt);
+    for (size_t i = 0; i < np && o + 32 < cap; i++) o += (size_t)snprintf(b + o, cap - o, "spv %s\n", spv[i]);
+    bool ok = shader_cache_write(SEAL_FILE, b, o);
+    free(b);
+    for (size_t i = 0; i < np; i++) free(spv[i]);
+    free(spv);
+    if (ok) LOG("[shader] seal: written (%zu SPIR-V, seen %zu); the next start skips the tour\n", np, sn);
+    else LOG("[shader] seal: not written (write failed)\n");
+    return ok;
+}
+
+// The seal for the cache as it is on disk now (after a package copy, or when the device has the package's cache but
+// lost the seal); the seen file is covered whole.
+#ifdef __ORBIS__
+static void seal_current(const char *romfs, const char *src, uint64_t list_hash) {
+    size_t sn = 0;
+    char *st = shader_seen_on() ? read_text(SEAL_SEEN, &sn) : NULL;
+    seal_write(romfs, src, list_hash, sn, false);
+    free(st);
+}
+#endif
+
+// PS4: the package carries the cache of a real run (/app0/assets/shadercache: spirv/, vk_pipelines.bin, shader_seen.txt
+// and the version). Copies it into cache/ when the device has no cache of this package version - the first tour then
+// only covers what the package lacks (a new seen record), or nothing at all. The version file is copied last: an
+// interrupted copy is redone, never used.
+#ifdef __ORBIS__
+static bool copy_file(const char *from, const char *to) {
+    FILE *a = fopen(from, "rb");
+    if (!a) return false;
+    FILE *b = fopen(to, "wb");
+    if (!b) { fclose(a); return false; }
+    char buf[1 << 16];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof buf, a)) > 0)
+        if (fwrite(buf, 1, n, b) != n) { ok = false; break; }
+    fclose(a);
+    ok &= fclose(b) == 0;
+    return ok;
+}
+
+static bool pkg_cache_bootstrap(void (*progress)(int done, int total)) {
+    size_t an = 0, bn = 0;
+    char *a = read_text(PKG_VERSION, &an);
+    if (!a) return false;  // (no packaged cache: a dev build)
+    char *b = read_text("cache/version.txt", &bn);
+    bool same = b && an == bn && !memcmp(a, b, an);
+    free(a);
+    free(b);
+    if (same) return false;  // (already from this package)
+    double t0 = ms_now();
+    mkdir("cache", 0755);
+    mkdir("cache/spirv", 0755);
+    remove(SEAL_FILE);  // (another package's seal: never checked against these files)
+    DIR *d = opendir(PKG_CACHE "/spirv");
+    int nspv = 0, copied = 0, failed = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d))) nspv += spv_name_ok(e->d_name);
+    int total = nspv + 3;
+    if (d) rewinddir(d);
+    while (d && (e = readdir(d))) {
+        if (!spv_name_ok(e->d_name)) continue;
+        char from[1100], to[1100];
+        snprintf(from, sizeof from, PKG_CACHE "/spirv/%s", e->d_name);
+        snprintf(to, sizeof to, SEAL_SPV_DIR "/%s", e->d_name);
+        if (copy_file(from, to)) copied++;
+        else failed++;
+        if (progress && (copied + failed) % 32 == 0) progress(copied + failed, total);
+    }
+    if (d) closedir(d);
+    if (copy_file(PKG_CACHE "/vk_pipelines.bin", SEAL_PCACHE) &&
+        copy_file(PKG_CACHE "/vk_pipelines.bin.tag", SEAL_PCACHE_TAG))
+        copied += 2;
+    else failed++;
+    size_t sn = 0;
+    char *st = read_text(PKG_CACHE "/shader_seen.txt", &sn);
+    if (st) {
+        shader_seen_merge(st);  // (keeps what the device learned, adds what the package has)
+        free(st);
+    }
+    if (copied) copied++;
+    bool ok = !failed && nspv;
+    if (ok && copy_file(PKG_VERSION, "cache/version.txt")) {
+        if (progress) progress(total, total);
+        LOG("[shader] package cache: copied %d SPIR-V + the pipeline cache in %.0f ms\n", copied - 1, ms_now() - t0);
+        return true;
+    }
+    LOG("[shader] package cache: copy failed (%d files); the tour covers it\n", failed + 1);
+    return false;
+}
+#endif
+
 // ------------------------------------------------------------------ the run
 static const char shipped_list[] =
 #include "shader_variants.inc"
@@ -556,9 +904,59 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         }
     } else list = strdup(shader_prep_shipped_list());  // (another game: its own list - LA's is LA's - and its seen list)
     if (!list || (!*list && !game_other())) { free(list); LOG("[shader] preparation: no variant list\n"); return false; }
-    if (!renderer_prepare_begin()) { free(list); LOG("[shader] preparation: no GPU device yet\n"); return false; }
+    // Fast path: a complete tour's seal for these exact inputs (and its pipeline cache) means no tour at all. The
+    // seal's SPIR-V is stat'ed only; none of the game files are indexed.
+    const char *src = getenv("LARECOMP_SHADER_LIST") ? "dev" : game_other() ? "other" : "shipped";
+    uint64_t list_hash = shader_code_hash((const uint8_t *)list, strlen(list));
+#ifdef __ORBIS__
+    // (the package's own cache, once per package version: the seal below then covers it, as after a tour. Same when the
+    // cache is that package's but the seal file was lost - a broken cache still tours, see seal_check)
+    if (pkg_cache_bootstrap(progress)) seal_current(romfs, src, list_hash);
+    else if (access(SEAL_FILE, F_OK) != 0 && access(PKG_VERSION, F_OK) == 0) seal_current(romfs, src, list_hash);
+#endif
+    const char *force = getenv("LARECOMP_SHADER_PREP_FULL");
+    bool record = getenv("LARECOMP_RECORD_KEYS") != NULL;  // (a recording tour: the point is to walk the list)
+    Seal seal = {0};
+    size_t missing_spv = 0;
+    const char *why = force && atoi(force) ? "LARECOMP_SHADER_PREP_FULL"
+                     : record ? "LARECOMP_RECORD_KEYS"
+                              : seal_check(romfs, src, list_hash, &seal, &missing_spv);
+    if (why) LOG("[shader] fast path: no (%s); full tour\n", why);
+    // Past here a tour runs. A valid seal only means the shipped list is done: records added to the player's list by
+    // the last session (the file is append-only; a rewritten file makes all of it new) are what may still need a
+    // background pass, and only those are prepared.
+    bool fast = why == NULL;
+    char *fill = NULL;
     uint64_t seen_game;
     char *seen = shader_seen_read(&seen_game);  // (the player's own list: after the shipped one)
+    size_t seen_cover = seen ? strlen(seen) : 0;  // (what this run can cover)
+    bool seen_rewritten = false;
+    if (fast) {
+        size_t n = seen ? strlen(seen) : 0;
+        bool covered = n >= seal.seen_len &&
+                       (!seal.seen_len || shader_code_hash((const uint8_t *)seen, (size_t)seal.seen_len) == seal.seen_hash);
+        fill = strdup(covered && seen ? seen + seal.seen_len : seen ? seen : "");
+        int nfill = 0;
+        for (const char *p = fill; p && *p; p++)
+            if ((p == fill || p[-1] == '\n') && (*p == 'G' || *p == 'C')) nfill++;
+        if (!nfill) {
+            if (missing_spv)
+                LOG("[shader] fast path: seal valid, %zu of %zu SPIR-V missing (they translate at first use); no tour, %.0f ms\n",
+                    missing_spv, seal.nspv, ms_now() - t0);
+            else LOG("[shader] fast path: seal valid, %zu SPIR-V present; no tour, %.0f ms\n", seal.nspv, ms_now() - t0);
+            if (progress) progress(0, 0), progress(1, 1);
+            seal_free(&seal);
+            free(seen);
+            free(fill);
+            free(list);
+            return true;
+        }
+        LOG("[shader] fast path: seal valid but %d new seen record(s); preparing only those", nfill);
+        if (missing_spv) LOG(", %zu of %zu SPIR-V missing (they translate at first use)", missing_spv, seal.nspv);
+        LOG("\n");
+    }
+    seal_free(&seal);
+    if (!renderer_prepare_begin()) { free(seen); free(fill); free(list); LOG("[shader] preparation: no GPU device yet\n"); return false; }
     if (progress) progress(0, 0);  // (the total once the game files are indexed)
     if (!idx_n) {
         idx_dir(romfs, 0);
@@ -586,9 +984,17 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
             }
             free(seen);
             seen = strdup(keep);
+            seen_rewritten = true;
         }
         shader_seen_prep_done(game, keep);
         free(keep);
+    }
+    if (fast) {  // (the fill alone: the shipped list's records are done already)
+        free(list);
+        list = fill;
+        fill = NULL;
+        free(seen);
+        seen = NULL;
     }
     // The records this run prepares, counted first so the count the start screen shows is real: lines that parse,
     // the player's own ones not in the shipped list, and only those whose shaders are in the game files
@@ -607,8 +1013,9 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         work[nwork++] = line;
         if (!own) nshipped = nwork;
     }
-    // done - pending moves both ways a little (builds finish on other threads): the count shown only goes up, and
-    // never past the total
+    // The bar follows the shaders *processed*: with the queued builds (renderer_prepare_pending) taken out, a cache
+    // hit queued thousands of builds and the bar sat clamped at 0 for minutes (the queue is filled up front). The
+    // count shown only goes up, and never past the total; the last builds still gate the end below.
     int total = nwork, shown = 0;
 #define PREP_REPORT(d) do { int d_ = (d); if (d_ > total) d_ = total; if (d_ > shown) shown = d_; \
                             if (progress) progress(shown, total); } while (0)
@@ -626,14 +1033,15 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         else failed++;
         free(dv);
         free(df);
-        if ((++done & 7) == 0) PREP_REPORT(done - renderer_prepare_pending());
+        if ((++done & 7) == 0) PREP_REPORT(done);
     }
     while (!(cancel && *cancel) && renderer_prepare_pending()) {  // (the last builds)
-        PREP_REPORT(done - renderer_prepare_pending());
+        PREP_REPORT(done);
         struct timespec ts = {0, 5000000};
         nanosleep(&ts, NULL);
     }
-    if (!(cancel && *cancel)) renderer_prepare_end();
+    bool completed = !(cancel && *cancel);
+    if (completed) renderer_prepare_end();
     PREP_REPORT(total);
 #undef PREP_REPORT
     free(work);
@@ -643,6 +1051,10 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     free(seen);
     LOG("[shader] prepared %d + %d seen before, not found %d%s%s (%d failed; index %zu shaders in %.0f ms, total %.0f ms)\n",
         prepared, prepared_seen, missing, cancel && *cancel ? ", " : "", cancel && *cancel ? "skipped" : "", failed, idx_n, t_idx, ms_now() - t0);
+    // (a cancelled run: no seal, the next start tours again. A fill that left failures: the old seal stays, so the
+    // next start is still fast and those records are retried)
+    if (completed && !(fast && failed)) seal_write(romfs, src, list_hash, seen_cover, seen_rewritten);
+    else if (completed && failed) LOG("[shader] seal: kept (%d record(s) failed, retried next start)\n", failed);
     return true;
 }
 

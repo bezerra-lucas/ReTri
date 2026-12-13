@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- PS4: drive the game's display timing from VideoOut vblank events.
+- PS4: render the 3D scene at 75% of the display in Auto, with bilinear upscaling.
+
+### Fixed
+- PS4: show a native loading screen until the game or setup screen is visible.
+- PS4: load the optional cosmetics index in the background when needed.
+- PS4: decode the game's WebM videos, including the title sequence.
+- PS4: reduce render memory use and handle failed shader allocations.
+
 ## [0.2.1] - 2026-12-07
 
 ### Fixed

@@ -99,6 +99,11 @@ eowrecomp --play --data-dir ~/Games/ReTri --no-update-check --set resolution=2x
 | `LARECOMP_SHOT_AT` | `frame,frame,...` (ascending) | Save the game image at each frame to `build/frames/frame_N.png`. |
 | `LARECOMP_SCREENSHOT_EVERY` | frames | Save the game image every N frames to `build/frame_N.png`. |
 
+On PS4, create `/data/retri/capture.request` over FTP while the game is running. The renderer consumes it
+and writes `capture-game.ppm` and `capture-window.ppm` in the same directory. The game capture reads the
+texture before compositing, and the window capture reads the swapchain after the overlay. Capture waits for GPU
+readback, so exclude that frame when measuring frame times.
+
 ### LARECOMP_INPUT format
 
 A comma-separated list of `frame:BUTTON:length` entries. The button is held from `frame` for `length` frames (default
@@ -262,6 +267,7 @@ These work on both Metal and Vulkan unless noted.
 | `LARECOMP_CHUNK_PASSES` | number | Submit a command buffer every N render passes (default 8; 0 = one per frame). |
 | `LARECOMP_SYNC_SHADERS` | 1 | Compile shaders on first use and wait for them, instead of in the background (repeatable tests). |
 | `LARECOMP_SHADER_PREP` | 0 / 1 | Run the shader preparation at boot. |
+| `LARECOMP_SHADER_PREP_FULL` | 0 / 1 | Tour every shader variant even when the preparation's seal is valid (A/B measurement of the fast start). |
 | `LARECOMP_INTEGRATED` | 0 / 1 | Treat the GPU as dedicated (0) or integrated (1) when picking default video settings. |
 | `LARECOMP_DYN_TEST` | number | Pin Dynamic resolution at this render height (units of 1080 lines). |
 | `LARECOMP_GAME_DYNRES` | 1 | Turn the game's own dynamic resolution back on (it is off by default). |

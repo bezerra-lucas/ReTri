@@ -11,10 +11,20 @@
 // compiles at first use (asynchronously, as before) and is logged as a first visit.
 //
 // The start screen runs it once the game files are set up or updated (runtime/ui/launcher.mm: a progress bar and
-// Skip), and on every later start in the background (warm system shader caches: well under a second here); a PLAY
-// before that is done shows the same bar. One run at a time. Later
-// (phase 2): a Metal binary archive and periodic Vulkan pipeline cache saves (renderer_prepare_end), and a tag that
-// invalidates them when the translator changes.
+// Skip), and on every later start in the background; a PLAY before that is done shows the same bar. One run at a
+// time.
+//
+// A complete tour writes a seal (cache/shader_prep.done): the game files' id, the build / translator, the list's hash,
+// the package's cache version, the pipeline cache it filled and every SPIR-V file it produced. A later start with a
+// valid seal stats those files and returns without touching the tour at all (a full tour is minutes; that is a few
+// hundred milliseconds at worst), leaving missing SPIR-V to be translated at first use. The seal is invalid after a
+// game update, a new build / translator, an edited list, a new package or a deleted cache (seal_check,
+// shader_prep.c), and a complete tour writes a new one. LARECOMP_SHADER_PREP_FULL=1 forces the tour regardless (A/B
+// measurement).
+//
+// PS4: the package can carry a cache made by a real run (/app0/assets/shadercache, staged from ps4/build.sh). On the
+// first start of a package version it is copied into cache/ and sealed, so the device only translates what the
+// package does not have - usually nothing.
 //
 // LARECOMP_RECORD_KEYS=<file> (dev): every program / pipeline / compute variant the game builds is appended to <file>
 // (one line each, deduplicated), e.g. during a shader tour (LARECOMP_SHADER_TOUR, runtime/ui/shader_tour.mm).
@@ -80,6 +90,7 @@ void shader_rec_note(const ShaderRec *r);
 // ready from the second run on. LARECOMP_SHADER_SEEN=0 turns it off (nothing recorded, nothing prepared from it).
 bool shader_seen_on(void);
 void shader_seen_note(const ShaderRec *r);
+void shader_seen_merge(const char *text);  // (package bootstrap) append another list's records this file lacks
 bool shader_seen_shipped(const char *line);  // the record (its text form) is in the shipped list
 // (preparation) the file's text (NULL: none) and the game id in its header (0: none)
 char *shader_seen_read(uint64_t *file_game);
@@ -115,6 +126,10 @@ void renderer_prepare_end(void);  // all builds done (e.g. keep the pipeline cac
 // up and reaches total when the last build is done; *cancel (any thread) stops it early (builds already started finish in the background). Logs
 // "[shader] prepared N + M seen before, not found K". Returns false
 // when it couldn't start (no list, no GPU device).
+//
+// With a valid seal (cache/shader_prep.done) and no LARECOMP_SHADER_PREP_FULL, the tour is skipped: the seal's
+// SPIR-V files are stat'ed, the bar is taken to its end, and the run returns true at once (missing files are logged
+// and left to first use). A complete tour writes the seal after renderer_prepare_end.
 bool shader_prep_run(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel);
 // (LARECOMP_SHADER_PREP=1, tests) the same at game start, before the game's first frame: runtime/nvn/objects.c
 void shader_prep_boot(const char *romfs);

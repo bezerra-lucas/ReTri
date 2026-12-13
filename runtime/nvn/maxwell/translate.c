@@ -3013,21 +3013,32 @@ static const BrxTab *brx_tab(const BrxTab *brx, int nbrx, size_t i) {
 }
 static bool static_stacks_resolve(const uint64_t *code, size_t end, const uint8_t *label, uint32_t *pop_target,
                                   const BrxTab *brx, int nbrx) {
-    int why = 0;  // 1 jump to no label, 2 paths disagree, 3 overflow, 4 call / indirect, 5 pop of empty, 6 pop target differs
-    StackState *at = calloc(end + 1, sizeof *at);
-    uint8_t *seen = calloc(end + 1, 1);
-    size_t *work = malloc((end + 1) * sizeof *work);
+    int why = 0;  // 1 no label, 2 paths disagree, 3 overflow, 4 call / indirect, 5 empty pop, 6 pop differs, 7 memory
+    size_t labels = 0;
+    for (size_t i = 0; i < end; ++i) labels += label[i] != 0;
+    if (!labels) return false;
+    // Only entry points go on the work list. Most instructions are not branch targets.
+    uint32_t *slot = calloc(end, sizeof *slot);
+    StackState *states = malloc(labels * sizeof *states);
+    size_t *work = malloc(labels * sizeof *work);
+    if (!slot || !states || !work) {
+        free(slot); free(states); free(work);
+        ss_why[7]++;
+        return false;
+    }
+    uint32_t nstates = 0;
     size_t nwork = 0;
     bool ok = true;
 #define ENQ(idx, st) do { size_t e_ = (idx); \
         if (e_ >= end || !label[e_]) { ok = false; why = 1; break; } \
-        if (seen[e_]) { if (memcmp(&at[e_], (st), sizeof(StackState))) { ok = false; why = 2; } break; } \
-        seen[e_] = 1; at[e_] = *(st); work[nwork++] = e_; } while (0)
+        uint32_t j_ = slot[e_]; \
+        if (j_) { if (memcmp(&states[j_ - 1], (st), sizeof(StackState))) { ok = false; why = 2; } break; } \
+        states[nstates++] = *(st); slot[e_] = nstates; work[nwork++] = e_; } while (0)
     StackState s0 = {0};
     ENQ(1, &s0);
     while (ok && nwork) {
         size_t i = work[--nwork];
-        StackState s = at[i];
+        StackState s = states[slot[i] - 1];
         for (bool first = true; ok; first = false, i++) {
             if (i % 4 == 0) continue;
             if (i >= end) break;                                   // past the last instruction: the end
@@ -3081,7 +3092,7 @@ static bool static_stacks_resolve(const uint64_t *code, size_t end, const uint8_
         }
     }
 #undef ENQ
-    free(at); free(seen); free(work);
+    free(slot); free(states); free(work);
     if (!ok) ss_why[why & 7]++;
     return ok;
 }
@@ -3661,11 +3672,11 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         if (ss < 0) { const char *e = getenv("LARECOMP_VK_STATIC_STACKS"); ss = e ? atoi(e) != 0 : maxwell_glsl_structured; }
         if (ss) {
             c->pop_target = calloc(end + 1, sizeof *c->pop_target);
-            c->static_stacks = static_stacks_resolve((const uint64_t *)code, end, label, c->pop_target, c->brx, c->nbrx);
+            c->static_stacks = c->pop_target && static_stacks_resolve((const uint64_t *)code, end, label, c->pop_target, c->brx, c->nbrx);
             static unsigned ss_yes, ss_no;  // (a progress line now and then: how many shaders lost their stacks)
             if (c->static_stacks) ss_yes++; else ss_no++;
             if ((ss_yes + ss_no) % 500 == 0)
-                fprintf(stderr, "[shader] static stacks: %u branchy shaders resolved, %u kept their stacks (no label %u, paths disagree %u, overflow %u, call / indirect %u, empty pop %u, pop target %u)\n", ss_yes, ss_no, ss_why[1], ss_why[2], ss_why[3], ss_why[4], ss_why[5], ss_why[6]);
+                fprintf(stderr, "[shader] static stacks: %u branchy shaders resolved, %u kept their stacks (no label %u, paths disagree %u, overflow %u, call / indirect %u, empty pop %u, pop target %u, allocation %u)\n", ss_yes, ss_no, ss_why[1], ss_why[2], ss_why[3], ss_why[4], ss_why[5], ss_why[6], ss_why[7]);
         }
     }
     Ast *plan = NULL; SBlock *sblk = NULL; int nsblk = 0; int *blk_of = NULL; Str saved_body = {0};

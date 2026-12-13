@@ -45,10 +45,31 @@ const char *touch_control_name(int i) {
     return i >= 0 && i < TOUCH_NCTL ? names[i] : "";
 }
 
+#if defined(__ORBIS__)
+#define DEF_UPSCALER UPSCALE_BILINEAR
+#define DEF_RES_MODE RES_Q75
+#else
+#define DEF_UPSCALER UPSCALE_SHARP
+#define DEF_RES_MODE RES_MATCH
+#endif
+
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
     .hud_pos = PLAT_TOUCH ? HUD_EDGES : HUD_CENTERED,  // (phones and tablets: as before the setting, clear of the thumbs)
+#if defined(__ORBIS__)
+    .res_mode = DEF_RES_MODE,
+    .dyn_min = 720,
+    .upscaler = DEF_UPSCALER,
+    .antialias = AA_FXAA,
+    .shadow_quality = SHADOW_DEFAULT,
+    .ao_quality = AO_SWITCH,
+#else
     .dyn_min = 540,
+    .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
+    .antialias = AA_OFF,
+    .shadow_quality = SHADOW_DEFAULT,
+    .ao_quality = AO_SWITCH,
+#endif
     .fullscreen = false,
     .volume = 1.0f,
     .reverb = true,
@@ -67,9 +88,7 @@ Settings g_settings = {
     .diff_damage = 1.0f,
     .walk_speed = 1.0f,
     .walk_speed_dungeons = false,
-    .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
     .upscaler_auto = true,
-    .shadow_quality = SHADOW_DEFAULT,
     .res_auto = true,
     .livesplit_host = "localhost:16834",
 #ifndef __APPLE__
@@ -180,9 +199,15 @@ const char *settings_language_name(void) {
     return "English";
 }
 
-int g_default_upscaler = UPSCALE_SHARP;
-int g_default_res_mode = RES_MATCH;
+int g_default_upscaler = DEF_UPSCALER;
+int g_default_res_mode = DEF_RES_MODE;
 bool g_gpu_integrated;
+// Whether the settings file (or --set) names dynamic_resolution: then Dynamic is the player's own choice and the
+// PS4 defaults leave it on (settings_resolve_defaults).
+static bool dyn_res_key;
+// The same for Show FPS (parse_key): the PS4 defaults it on - a console run is judged by the frame time, and nothing
+// else on screen says it - but turning it off in the menu writes the key, so off stays off.
+static bool show_fps_key;
 
 static const char *res_name(int m) {
     static char n[8];
@@ -190,18 +215,49 @@ static const char *res_name(int m) {
     return m == RES_Q75 ? "75%" : m == RES_Q50 ? "50%" : m == RES_Q25 ? "25%" : "match";
 }
 
+static const char *ups_name(int q) {
+    return q == UPSCALE_OFF ? "off" : q == UPSCALE_BILINEAR ? "bilinear" : q == UPSCALE_FSR1 ? "fsr1" : "metalfx";
+}
+static const char *aa_name(int q) { return q == AA_FXAA ? "fxaa" : q == AA_SMAA ? "smaa" : "off"; }
+#if defined(__ORBIS__)
+static const char *shadow_name(int q) {
+    static const char *const n[] = {"off", "0.5x", "default", "2x", "3x", "4x"};
+    return n[q >= SHADOW_OFF && q <= SHADOW_4X ? q : SHADOW_DEFAULT];
+}
+static const char *ao_name(int q) { return q == AO_HIGH ? "high" : q == AO_OFF ? "off" : "switch"; }
+#endif
+
 void settings_resolve_defaults(bool integrated) {
     const char *e = getenv("LARECOMP_INTEGRATED");
     if (e && *e) integrated = atoi(e) != 0;
+#if defined(__ORBIS__)
+    // On PS4, 1080p gameplay went over the 16.7 ms GPU budget. Auto renders the 3D scene at 75% of the
+    // 1080p output (810p, close to EoW's 792p docked scene), with bilinear upscaling and FXAA.
+    // Keep explicit resolution and upscaling choices, including 1x for a full 1080p scene.
+    (void)integrated;
+    g_gpu_integrated = false;
+    g_default_upscaler = DEF_UPSCALER;
+    g_default_res_mode = DEF_RES_MODE;
+    // Show FPS on: the console's own runs are judged by the frame time, and there is no other sign of it on screen (the
+    // log's [fps] line is the other way to read it). Only until the player turns it off, which writes the key.
+    if (!show_fps_key) g_settings.show_fps = FPS_TOP_LEFT;
+    // A larecomp.ini copied from a PC can say dynamic_resolution = 1 while its resolution is still "auto": that is
+    // not this player's choice, so Dynamic only stays on when the file names the key (dyn_res_key, settings_apply).
+    if (!dyn_res_key) g_settings.dyn_res = false;
+#else
     g_gpu_integrated = integrated;
     g_default_upscaler = integrated ? UPSCALE_BILINEAR : UPSCALE_SHARP;
-    g_default_res_mode = RES_MATCH;  // (Dynamic is not a default until it is reliable: user 2026-10-18)
+    g_default_res_mode = DEF_RES_MODE;  // (Dynamic is not a default until it is reliable: user 2026-10-18)
+#endif
     if (g_settings.upscaler_auto) g_settings.upscaler = g_default_upscaler;
     if (g_settings.res_auto) g_settings.res_mode = g_default_res_mode;
+#ifndef __ORBIS__
+    // (the PS4's line, with its own fields, is logged by settings_load once the file has been read)
     LOG("[settings] %s GPU: upscaler %s (%s), resolution %s (%s)%s, anti-aliasing %s\n", integrated ? "integrated" : "discrete / other",
-        g_settings.upscaler == UPSCALE_BILINEAR ? "bilinear" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "metalfx",
+        ups_name(g_settings.upscaler),
         g_settings.upscaler_auto ? "default" : "chosen", res_name(g_settings.res_mode), g_settings.res_auto ? "default" : "chosen",
-        g_settings.dyn_res ? ", dynamic" : "", g_settings.antialias == AA_SMAA ? "smaa" : "off");
+        g_settings.dyn_res ? ", dynamic" : "", aa_name(g_settings.antialias));
+#endif
 }
 
 // Keys whose value may be empty (the rest: a line without one is skipped)
@@ -232,6 +288,7 @@ static bool settings_apply(const char *key, const char *val) {
     else if (!strcmp(key, "menu_sounds")) g_settings.menu_sounds = atoi(val) != 0;
     else if (!strcmp(key, "show_fps")) {  // (older files: 0 / 1, and 1 was the top right)
         static const char *const corners[] = {"off", "top_left", "top_right", "bottom_left", "bottom_right"};
+        show_fps_key = true;
         g_settings.show_fps = atoi(val) ? FPS_TOP_RIGHT : FPS_OFF;
         for (int i = 0; i < N_FPS_CORNERS; i++)
             if (!strcmp(val, corners[i])) g_settings.show_fps = i;
@@ -249,22 +306,24 @@ static bool settings_apply(const char *key, const char *val) {
         g_settings.res_auto = !strcmp(val, "auto");
         if (g_settings.res_auto) { g_settings.res_mode = g_default_res_mode; return true; }
         // ("dynamic": older files, when Dynamic was one of these - its toggle now, over Match display)
-        if (!strcmp(val, "dynamic")) { g_settings.dyn_res = true, g_settings.res_mode = RES_MATCH; return true; }
+        if (!strcmp(val, "dynamic")) { g_settings.dyn_res = true, g_settings.res_mode = RES_MATCH, dyn_res_key = true; return true; }
         g_settings.res_mode = (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                               !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
                               (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
     }
-    else if (!strcmp(key, "upscaler")) {  // (metalfx / fsr1: this OS's; auto: never chosen, the GPU's default)
+    else if (!strcmp(key, "upscaler")) {  // (off / bilinear / metalfx or fsr1: this OS's; auto: never chosen, the GPU's default)
         g_settings.upscaler_auto = !strcmp(val, "auto");
-        if (!g_settings.upscaler_auto) g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;
-        else g_settings.upscaler = g_default_upscaler;
+        if (g_settings.upscaler_auto) g_settings.upscaler = g_default_upscaler;
+        else g_settings.upscaler = !strcmp(val, "off") ? UPSCALE_OFF
+                                  : !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;
     }
-    else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : AA_SMAA;  // ("fxaa": SMAA now)
+    else if (!strcmp(key, "antialias"))  // (off / fxaa / smaa; "smaa" was the only one before fxaa existed)
+        g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
     else if (!strcmp(key, "shadows"))  // ("high": test builds of #602 before 3x and 4x, the same as 2x)
         g_settings.shadow_quality = !strcmp(val, "2x") || !strcmp(val, "high") ? SHADOW_2X
                                   : !strcmp(val, "3x") ? SHADOW_3X : !strcmp(val, "4x") ? SHADOW_4X : !strcmp(val, "off") ? SHADOW_OFF
                                   : !strcmp(val, "0.5x") ? SHADOW_HALF : SHADOW_DEFAULT;
-    else if (!strcmp(key, "dynamic_resolution")) g_settings.dyn_res = atoi(val) != 0;
+    else if (!strcmp(key, "dynamic_resolution")) g_settings.dyn_res = atoi(val) != 0, dyn_res_key = true;
     else if (!strcmp(key, "dynamic_min")) {
         int m = atoi(val);  // (anything else, the old 25 / 50 / 75%: 540)
         g_settings.dyn_min = m == 360 || m == 720 ? m : 540;
@@ -550,6 +609,17 @@ void settings_load(void) {
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     if (g_settings.rumble_strength < 25 || g_settings.rumble_strength > 100) g_settings.rumble_strength = 100;
+#if defined(__ORBIS__)
+    // The GPU device may have been up before this file was read (launcher.mm's --play: ui_window_init, then the boot's
+    // settings_load): settle the GPU-dependent image defaults on what the file really says now. A chosen value is
+    // kept. Report the effective settings once the file is in.
+    settings_resolve_defaults(g_gpu_integrated);
+    LOG("[settings] PS4 (Jaguar, GCN 1.1): resolution %s (%s; 1x is 1080p native), upscaler %s (%s), anti-aliasing %s, "
+        "shadows %s, ambient occlusion %s, dynamic resolution %s\n", res_name(g_settings.res_mode),
+        g_settings.res_auto ? "default" : "chosen", ups_name(g_settings.upscaler), g_settings.upscaler_auto ? "default" : "chosen",
+        aa_name(g_settings.antialias), shadow_name(g_settings.shadow_quality), ao_name(g_settings.ao_quality),
+        g_settings.dyn_res ? "on" : "off");
+#endif
 }
 
 // The settings file's text (settings_save writes it)
@@ -576,9 +646,9 @@ static void write_settings(FILE *f) {
 #ifdef __APPLE__
     fprintf(f, "metal_hud = %d\n", g_settings.metal_hud);
 #endif
-    fprintf(f, "upscaler = %s\n", g_settings.upscaler_auto ? "auto" : g_settings.upscaler == UPSCALE_METALFX ? "metalfx" :
-                                   g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "bilinear");
-    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : "off");
+    fprintf(f, "upscaler = %s\n", g_settings.upscaler_auto ? "auto" : g_settings.upscaler == UPSCALE_OFF ? "off" :
+                                   g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "bilinear");
+    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_FXAA ? "fxaa" : g_settings.antialias == AA_SMAA ? "smaa" : "off");
     {
         static const char *sh[] = {"off", "0.5x", "default", "2x", "3x", "4x"};
         int q = g_settings.shadow_quality;

@@ -7,13 +7,14 @@ enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { HUD_CENTERED = 0, HUD_EDGES = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9 /* output_scale.c's mode while dyn_res is on */, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
-enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows: AMD FSR 1 */ };
+enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows: AMD FSR 1 */,
+       UPSCALE_OFF = 3 /* no scaling: 1:1 at native, nearest when the image is smaller (a console's "off") */ };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
-enum { AA_OFF = 0, AA_SMAA = 1 };
+enum { AA_OFF = 0, AA_FXAA = 1 /* the consoles' cheap AA: one pass, no extra images */, AA_SMAA = 2 };
 // the game's shadow map: none, half the Switch's size, or 1 to 4 times it (output_scale_shadow). In menu order.
 enum { SHADOW_OFF = 0, SHADOW_HALF, SHADOW_DEFAULT, SHADOW_2X, SHADOW_3X, SHADOW_4X };
 enum { FPS_TARGET_60 = 0, FPS_TARGET_30 = 1, FPS_TARGET_MIXED = 2 };  // Internal FPS target (pace.c pace_target_30)
@@ -40,7 +41,7 @@ typedef struct {
     bool res_auto;       // never chosen: the default for this GPU (settings_resolve_defaults); saved as "auto"
     bool dyn_res;        // Dynamic resolution (its own toggle since 2026-11-12, was res_mode RES_DYNAMIC): up to the
                          // display's resolution, res_mode set aside while it's on (output_scale.c)
-    int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
+    int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (Off: 1:1 / nearest, MetalFX: macOS, FSR 1: Windows)
     bool upscaler_auto;  // never chosen: the default for this GPU (settings_resolve_defaults); saved as "auto"
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     int ao_quality;      // AO_*: the resolution of the game's ambient occlusion
@@ -156,15 +157,16 @@ void settings_save(void);
 // The settings as larecomp.ini would hold them, with this run's --set ones (malloc'd; NULL: couldn't): --list-settings
 char *settings_text(void);
 // At device init: the defaults that depend on the GPU. integrated (Vulkan: an integrated GPU; never on macOS): plain
-// bilinear upscaling instead of the sharp upscaler, whose pass at the window's size costs as much as the game's frame
-// there (UHD 770: FSR 1 + SMAA 8 ms of GPU per frame at 1080p, 20 ms at 4K), and Dynamic resolution instead of Match
-// display. A player's own choice is kept. Anti-aliasing is off by default everywhere. LARECOMP_INTEGRATED=0/1 (test):
-// treat the GPU as dedicated / integrated.
+// bilinear upscaling and Match display, the sharp upscaler's pass at the window's size costing as much as the game's
+// frame there (UHD 770: FSR 1 + SMAA 8 ms of GPU per frame at 1080p, 20 ms at 4K).
+// The PS4's defaults are a 75% 3D scene, bilinear upscaling, FXAA, and the Switch's shadows and AO:
+// settings.c settings_resolve_defaults. A player's own choice is kept. Anti-aliasing is off by default except on the
+// PS4. LARECOMP_INTEGRATED=0/1 (test): treat the GPU as dedicated / integrated (no effect on the PS4).
 void settings_resolve_defaults(bool integrated);
 extern int g_default_upscaler;  // UPSCALE_*: what the menu shows as the default
 extern int g_default_res_mode;  // RES_*: likewise
-// An integrated GPU (as settings_resolve_defaults was told): the fixed 1x renders 1280x720 there, what the game itself
-// picked on such a GPU (runtime/nvn/output_scale.c)
+// An integrated GPU (as settings_resolve_defaults was told; false on the PS4): the fixed 1x renders 1280x720 there,
+// what the game itself picked on such a GPU (runtime/nvn/output_scale.c)
 extern bool g_gpu_integrated;
 // The language code to serve the game ("es", "en-US", ...): the setting, or the host locale for LANG_AUTO
 const char *settings_language(void);

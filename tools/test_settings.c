@@ -19,20 +19,35 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "upscaler-auto")) {  // "upscaler = auto" / no upscaler line: the GPU's default
         settings_load();
         assert(g_settings.upscaler_auto);
+#if defined(__ORBIS__)
+        settings_resolve_defaults(true);
+        assert(g_settings.upscaler == UPSCALE_BILINEAR && g_default_upscaler == UPSCALE_BILINEAR);
+        settings_resolve_defaults(false);
+        assert(g_settings.upscaler == UPSCALE_BILINEAR);
+#else
         settings_resolve_defaults(true);
         assert(g_settings.upscaler == UPSCALE_BILINEAR && g_default_upscaler == UPSCALE_BILINEAR);
         settings_resolve_defaults(false);
         assert(g_settings.upscaler == UPSCALE_SHARP);
+#endif
         settings_save();  // (still "auto")
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "res-auto")) {  // "resolution = auto" / none: Match display on every GPU (Dynamic is no default yet)
+    if (argc == 2 && !strcmp(argv[1], "res-auto")) {  // "resolution = auto" / none: Match display on a PC, 75% on the PS4
         settings_load();
         assert(g_settings.res_auto);
         settings_resolve_defaults(true);
+#if defined(__ORBIS__)
+        assert(g_settings.res_mode == RES_Q75 && g_default_res_mode == RES_Q75 && !g_gpu_integrated);
+#else
         assert(g_settings.res_mode == RES_MATCH && g_default_res_mode == RES_MATCH && g_gpu_integrated);
+#endif
         settings_resolve_defaults(false);
+#if defined(__ORBIS__)
+        assert(g_settings.res_mode == RES_Q75 && !g_gpu_integrated);
+#else
         assert(g_settings.res_mode == RES_MATCH && !g_gpu_integrated);
+#endif
         settings_save();  // (still "auto")
         return 0;
     }
@@ -73,6 +88,11 @@ int main(int argc, char **argv) {
         settings_load();
         assert(g_settings.aspect == ASPECT_ORIGINAL);
         assert(!strcmp(g_settings.rando_seed, "X"));
+        settings_save();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "roundtrip")) {  // parse + save as they are (AA / upscaler names, PS4 values)
+        settings_load();
         settings_save();
         return 0;
     }

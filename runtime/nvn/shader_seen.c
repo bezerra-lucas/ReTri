@@ -241,3 +241,36 @@ void shader_seen_prep_done(uint64_t game, const char *keep) {
     }
     pthread_mutex_unlock(&f_lock);
 }
+
+// (package bootstrap, shader_prep.c) add the records of another list (the packaged cache's) that the file lacks.
+// The file's own records stay first and stay there: the next preparation's coverage is never lost this way.
+void shader_seen_merge(const char *text) {
+    if (!shader_seen_on() || !text) return;
+    pthread_mutex_lock(&f_lock);
+    known_load();
+    size_t before = file_n;
+    FILE *f = NULL;
+    for (const char *p = text; p && *p;) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        size_t m = n;
+        while (m && (p[m - 1] == '\r' || p[m - 1] == ' ')) m--;
+        if (m && (p[0] == 'G' || p[0] == 'C')) {
+            uint64_t h = line_hash(p, m);
+            if (file_n < SEEN_MAX && !hs_has(&known, h)) {
+                if (!f) {
+                    struct stat sb;
+                    mkdir("cache", 0755);
+                    bool fresh = stat(SEEN_FILE, &sb) != 0 || sb.st_size == 0;
+                    f = fopen(SEEN_FILE, "ab");
+                    if (f && fresh && game_id) fprintf(f, "# shader_seen game %016llx\n", (unsigned long long)game_id);
+                }
+                if (f && fprintf(f, "%.*s\n", (int)m, p) > 0) hs_add(&known, h), file_n++;
+            }
+        }
+        p += n + (e != NULL);
+    }
+    if (f) fclose(f);
+    if (file_n > before) LOG("[shader] seen list: %zu records merged from the package\n", file_n - before);
+    pthread_mutex_unlock(&f_lock);
+}

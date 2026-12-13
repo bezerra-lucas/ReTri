@@ -76,7 +76,7 @@ static uint64_t free_window(uint64_t size) {
 }
 #endif
 static bool reserve_dyn_window(void) {
-#if PLAT_IOS
+#if PLAT_IOS || defined(__ORBIS__)
     // (the kernel's reserves leave a few gaps that move with every launch: the smallest one the packed window fits,
     //  read off the map - runtime/platform/ios.c. 1 GB aligned rather than 4: the gaps are a few GB, and the game's
     //  own address arithmetic only sees its regions' 1 GB alignment; ADRP's 4 KB page offsets hold at any base)
@@ -160,7 +160,7 @@ void reboot_test_frame(uint64_t frame) {
 #ifdef __APPLE__
 extern const ResetFn __start_resets[] __asm__("section$start$__DATA$__rt_reset");
 extern const ResetFn __stop_resets[] __asm__("section$end$__DATA$__rt_reset");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__ORBIS__)
 extern const ResetFn __start_resets[], __stop_resets[];  // (ELF: defined by the linker)
 #else
 // PE/COFF: .rst$a < .rst$m (entries, hle.h) < .rst$z (the linker sorts by the text after '$')
@@ -392,7 +392,7 @@ void rt_cli_print(const char *s) {
 // their atexit handlers: runtime/nvn/vulkan/device.c)
 static void cli_exit(int code) {
     fflush(stdout), fflush(stderr);
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
     plat_terminate_code(code);
 #endif
     _exit(code);
@@ -485,6 +485,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--build-ios")) { plat_cli_begin(); break; }
 #endif
     plat_init();
+#ifdef __ORBIS__
+    extern void ps4kit_wait_for_splash_content(void);
+    ps4kit_wait_for_splash_content();
+#endif
 #ifdef LARECOMP_DYN_BASE
     LOG("[boot] guest window %llx-%llx (moving: rt.h)\n", (unsigned long long)GUEST_LO, (unsigned long long)GUEST_HI);
 #endif
@@ -510,6 +514,12 @@ int main(int argc, char **argv) {
     bool no_launcher = nl && *nl && strcmp(nl, "0");
     const char *pe = getenv("LARECOMP_PLAY");
     bool skip_launcher = no_launcher || getenv("LARECOMP_INPUT") || (pe && *pe && strcmp(pe, "0"));  // (--play; tests)
+#ifdef __ORBIS__
+    // The console has one game and nothing to choose: go straight to it. The start screen is for setup and only
+    // comes up when asked (LARECOMP_LAUNCHER=1, or a forced launcher).
+    const char *ln = getenv("LARECOMP_LAUNCHER");
+    if (!(ln && *ln && strcmp(ln, "0"))) skip_launcher = true;
+#endif
     if (getenv("LARECOMP_FORCE_LAUNCHER")) skip_launcher = false;  // (test: the start screen, then the scripted input)
     static char arg_root[4096], arg_kit[4096];  // (>= PATH_MAX: Bionic's fortified realpath checks it)
     bool build_ios = false;
@@ -566,7 +576,8 @@ int main(int argc, char **argv) {
     if (build_ios) { fprintf(stderr, "the iOS export isn't in this build of ReTri\n"); return 1; }
 #endif
     // --play (no start screen): its shader preparation all the same, before the boot. Still running after a moment (the
-    // first start, cold shader caches): the start screen with its bar, then the game. (Test runs: as before.)
+    // first start, cold shader caches): the start screen with its bar, then the game. PS4 keeps its system splash
+    // during preparation and only shows the start screen if the game setup is incomplete. (Test runs: as before.)
     if (skip_launcher && !no_launcher && !getenv("LARECOMP_INPUT") && !build_ios) {
         extern bool launcher_play_prepare(const char *root);
         extern void launcher_autoplay(void);

@@ -13,6 +13,12 @@
 
 static uint64_t n_pipes, pipe_ns, n_hits, n_progs, prog_ns, n_tr, tr_ns, n_uploads, upload_bytes, n_hashes;
 
+// For the frame rate log (pace.c fps_log): the pipelines built so far and their time. Preparation's cost is spread
+// through the run (a first visit builds in the background), so it is the game's own frames that have to show it.
+void slow_pipeline_totals(uint64_t *pipes, uint64_t *ns) {
+    *pipes = GET(n_pipes), *ns = GET(pipe_ns);
+}
+
 void slow_note_build(const char *what, uint64_t ns) {
     if (!strncmp(what, "pipeline", 8)) ADD(n_pipes, 1), ADD(pipe_ns, ns);
     else ADD(n_progs, 1), ADD(prog_ns, ns);
@@ -52,18 +58,23 @@ static uint64_t d(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }  // (a b
 #define LINES_PER_WINDOW 20
 
 // The level now, compared with the one seen last: a change starts a load window. False: not in play (title, file
-// select, the start screen, a reboot) - loading as well.
+// select, the start screen, a reboot) - loading as well. Another game has no LA save in play (game_in_play is LA's):
+// there a level's jump request object is what play is (hle/warp_other.c) - without it the whole EoW overworld was
+// filed as "during loads" and every one of its slow frames was swallowed by the rate limit (105 in the reference log).
 static bool level_check(uint64_t now, uint64_t *changed_at, char *name, size_t n) {
     extern const char *game_level_name(void);
     extern int game_in_play(void);
+    extern const char *game_other(void);                // game_addresses.c
+    extern int warp_other_in_play(void);                // hle/warp_other.c
+    extern const char *warp_other_current_level(void);  // hle/warp_other.c
     static char last[64];
-    const char *lv = game_level_name();
+    const char *lv = game_other() ? warp_other_current_level() : game_level_name();
     if (strncmp(lv, last, sizeof last - 1)) {
         snprintf(last, sizeof last, "%s", lv);
         *changed_at = now;
     }
     if (name) snprintf(name, n, "%s", last);
-    return game_in_play() != 0;
+    return game_other() ? warp_other_in_play() != 0 : game_in_play() != 0;
 }
 
 void slow_frame_present(uint64_t now, uint64_t gcpu) {
@@ -75,6 +86,7 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
     }
     if (!limit) return;
     static uint64_t last, frames, changed_at, win_start, win_lines, win_busy, win_load;
+    static uint64_t win_n, win_ms_sum, win_worst, win_pipes0, win_pipes_ns0;  // (what the limit swallowed)
     static Snap prev;
     Snap cur;
     snap(&cur, gcpu);
@@ -84,19 +96,28 @@ void slow_frame_present(uint64_t now, uint64_t gcpu) {
     if (!(frames & 15)) level_check(now, &changed_at, NULL, 0);  // (sampled: a level change starts a load window)
     if (win_start && now - win_start >= WINDOW_NS) {
         if (win_busy || win_load) {
+            // A machine whose frames all pass the limit (the console at 8 fps) has its whole minute swallowed by the 20
+            // lines: its average, its worst and the pipelines built in it are the only detail left, so they are here.
             char s[160] = "";
             if (win_busy) snprintf(s, sizeof s, "%llu past the limit of %d lines", (unsigned long long)win_busy, LINES_PER_WINDOW);
             if (win_load)
                 snprintf(s + strlen(s), sizeof s - strlen(s), "%s%llu during loads", win_busy ? ", " : "", (unsigned long long)win_load);
-            LOG("[slow] %llu more slow frame%s in the last minute, not logged (%s)\n", (unsigned long long)(win_busy + win_load),
-                win_busy + win_load == 1 ? "" : "s", s);
+            uint64_t pipes = d(GET(n_pipes), win_pipes0), pipe_ns = d(GET(pipe_ns), win_pipes_ns0);
+            LOG("[slow] %llu more slow frame%s in the last minute, not logged (%s; %llu ms average, %llu ms worst, %.1f fps, "
+                "%llu pipeline%s built in %.0f ms)\n", (unsigned long long)(win_busy + win_load),
+                win_busy + win_load == 1 ? "" : "s", s, (unsigned long long)(win_n ? win_ms_sum / win_n : 0),
+                (unsigned long long)win_worst, win_n ? 1e3 * win_n / (double)(win_ms_sum ? win_ms_sum : 1) : 0.0,
+                (unsigned long long)pipes, pipes == 1 ? "" : "s", pipe_ns / 1e6);
         }
         win_start = win_lines = win_busy = win_load = 0;
+        win_n = win_ms_sum = win_worst = 0, win_pipes0 = GET(n_pipes), win_pipes_ns0 = GET(pipe_ns);
     }
     if (gap > (uint64_t)limit) {
         char lv[64];
         bool play = level_check(now, &changed_at, lv, sizeof lv);
-        if (!win_start) win_start = now;
+        if (!win_start) win_start = now, win_pipes0 = GET(n_pipes), win_pipes_ns0 = GET(pipe_ns);
+        win_n++, win_ms_sum += gap / 1000000;
+        if (gap / 1000000 > win_worst) win_worst = gap / 1000000;
         static int all = -1;  // LARECOMP_SLOW_FRAME_ALL=1 (diagnostics): loads too (EoW reads "not in play" in places)
         if (all < 0) all = getenv("LARECOMP_SLOW_FRAME_ALL") != NULL;
         if (!all && (!play || now - changed_at < LOAD_NS)) win_load++;

@@ -82,6 +82,11 @@ static void start(void) {
     if (getenv("LARECOMP_RQ_START_DELAY_MS")) usleep((unsigned)atoi(getenv("LARECOMP_RQ_START_DELAY_MS")) * 1000u);  // (test: the race)
     const char *e = getenv("LARECOMP_RENDER_THREAD");
     int want = !e || atoi(e) != 0;
+#ifdef __ORBIS__
+    /* PS4: the render thread stopped translating while a present was pending (fence "its list not translated
+     * yet", queued/done frozen) and the frame waited forever. On the game thread there is no such handoff. */
+    if (!e) want = 0;
+#endif
     if (want) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);

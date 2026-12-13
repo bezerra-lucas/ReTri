@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
 #include <errno.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -60,6 +60,9 @@ static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre
 static VkQueryPool prof_qp;  // the GPU timer's timestamps (3 per ring slot: start, end, window image acquired)
 static uint64_t prof_win, prof_span, prof_wframes;  // (profiling) the window image's submissions: GPU ns, frame spans, count
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+#ifdef __ORBIS__
+static uint64_t stat_list_cpu_ns;
+#endif
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
 uint64_t prof_up_ns = ~0ull;  // textures.c upload checks (~0: profiling off)
@@ -132,7 +135,7 @@ static int pages_cpu_written(uint64_t addr, uint64_t size, uint32_t since, uint3
 static const char *heap_tracking_reason(void);  // (why the heap has no page write tracking, for the log)
 static bool gmir_on(void);         // (shader global memory as copies: no heap import, issue #483)
 static void gmir_writeback(void);  // (... what the GPU stored, into guest memory)
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
 static bool gmem_mprotect_broken;  // (exec.c guest heap: driver memory that page protection corrupts)
 #endif
 // The page the "is there write tracking?" probes query (a query may protect it): the top of the heap range, which
@@ -151,7 +154,7 @@ static bool overlap_on(void) {
         }
         bool tracked = (!w || atoi(w) != 0) && pages_cpu_written(TRACK_PROBE_PAGE, 4096, 0, &g) >= 0;
         if (e) on = atoi(e) != 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
         else if (VK_OVERLAP_DEFAULT && !tracked && gmem_mprotect_broken) on = 1;  // (driver memory without page
                                                                                   //  protection: the hash probe)
 #endif
@@ -1268,6 +1271,12 @@ const char *renderer_stats(void) {
              compiles, (unsigned long long)stat_feedback_copies, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)__atomic_exchange_n(&stat_deferred, 0, __ATOMIC_RELAXED), (unsigned long long)(stat_snap_bytes >> 10),
              (unsigned long long)stat_snap_copies);  // (overlap: SyncWaits returned early; storage copies made)
+#ifdef __ORBIS__
+    // Commands run on the game's thread on PS4, so the game CPU counter includes Vulkan translation.
+    size_t stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", command CPU %.1fms", stat_list_cpu_ns / 1e6);
+    stat_list_cpu_ns = 0;
+#endif
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     {
         extern void vk_alias_stats(void);
@@ -2177,6 +2186,13 @@ static bool spirv_strip_early_tests(uint32_t *w, size_t *nwords) {
     return false;
 }
 
+// The modules own their compiled code; draw binding only needs the ShaderInfo metadata.
+static void release_glsl(ShaderInfo *info) {
+    if (!info) return;
+    free(info->msl);
+    info->msl = NULL;
+}
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     uint64_t t0 = SDL_GetTicksNS();
@@ -2184,6 +2200,8 @@ static void compile_program(void *arg) {
     size_t nv = 0, nf = 0;
     uint32_t *sv = vk_glsl_to_spirv(p->vi->msl, STAGE_VERTEX, "vs", &nv);
     uint32_t *sf = sv ? vk_glsl_to_spirv(p->fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
+    release_glsl(p->vi);
+    release_glsl(p->fi);
     if (!sv || !sf) { free(sv); free(sf); atomic_store(&p->state, 2); build_end(bs); return; }
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
@@ -2254,6 +2272,7 @@ static bool translate_program_now(Prog *p) {
     }
     if (!p->fi->msl) {
         LOG("[shader] FS translate failed: %s\n", p->fi->error);
+        release_glsl(p->vi);
         atomic_store(&p->state, 2);
         return false;
     }
@@ -4464,7 +4483,7 @@ static bool gmem_import(uint64_t size) {
 // Default on for RADV and Mesa's PanVK (issue #483); LARECOMP_VK_HEAP_DMABUF=0 off, =1 on any Linux driver with dma-buf
 // export or placed maps. LARECOMP_VK_NO_GMEM: off.
 // LARECOMP_VK_HEAP_PLACED=0: the dma-buf mapping even where placed maps exist (tests).
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
 static bool gmem_dmabuf;  // the heap is the driver's memory mapped at HEAP_BASE
 static bool gmem_placed;  // ... by the driver (vkMapMemory2KHR, placed): unmapped through it at a reboot
 static uint32_t gmem_dmabuf_type;  // (its memory type)
@@ -4676,7 +4695,7 @@ static bool gmem_userptr;  // the heap is imported by host pointer: userptr (ver
 static bool heap_is_userptr(void) { return gmem_userptr; }  // (the storage write watch: off over a userptr import)
 static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no page write tracking here)
     if (gmem_userptr) return "the guest heap is a userptr import, which the OS can't track";
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
     if (gmem_dmabuf) return "the guest heap is driver memory (dma-buf), which the OS can't track";
     return "no userfaultfd write tracking or PAGEMAP_SCAN (Linux 6.7+)";
 #else
@@ -4686,7 +4705,7 @@ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no
 // The whole heap as one userptr import (not chunks) on AMD: each submission has amdgpu check all of its pages
 static bool heap_whole_userptr(void) { return gmem_userptr && !gc_lazy && g_vk.props.vendorID == 0x1002; }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
 // The heap as the driver's memory (LARECOMP_VK_HEAP_DMABUF), tried once per boot. gmir_on tries it when it decides
 // (the copies are skipped only if the heap really is driver memory); a first failure keeps the copies and isn't
 // retried. A later boot (title screen) must make it again: shaders were set up without copies by then.
@@ -4702,12 +4721,12 @@ static bool guest_heap_dmabuf(void) {
 
 void backend_guest_heap_prepare(void) {
     gmem_userptr = false;
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
     guest_heap_dmabuf();
 #endif
     if (!g_vk.dev) return;
     gmem_chunk_shift();  // (the chunk / lazy decision, before the first draw binds anything)
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
     // driver memory: write tracking can't watch that mapping (its queries over the heap would fail; PAGEMAP_SCAN
     // refuses a range without userfaultfd write protection), so it's off there too
     if (gmem_dmabuf) {
@@ -4719,6 +4738,7 @@ void backend_guest_heap_prepare(void) {
         // and every page mapped now, while nothing has touched it yet; mprotect then only changes the entries'
         // permissions (and nothing here drops heap page entries later). About 2.5 s and 6.5 MB of page tables for
         // 3.3 GB. LARECOMP_VK_HEAP_PREFAULT=0: not done.
+#ifdef MADV_NOHUGEPAGE
         const char *st = getenv("LARECOMP_SOFT_WRITE_TRACKING"), *pf = getenv("LARECOMP_VK_HEAP_PREFAULT");
         if (!(st && !atoi(st)) && !(pf && !atoi(pf))) {
             uint64_t t0 = SDL_GetTicksNS();
@@ -4740,6 +4760,7 @@ void backend_guest_heap_prepare(void) {
                 r ? " - madvise failed: soft tracking off" : "", (unsigned long long)((SDL_GetTicksNS() - t0) / 1000000));
             if (r) { gmem_mprotect_broken = true; return; }
         }
+#endif
         plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);  // (no userptr: a protection change is the CPU's alone)
         return;
     }
@@ -5488,7 +5509,7 @@ static bool gmir_on(void) {
         if (!g_vk.dev) return false;  // (not decided before the device)
         const char *e = getenv("LARECOMP_VK_GMEM_MIRROR");
         on = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GMEM") && (!e || atoi(e) != 0);
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
         // The heap as the driver's memory: shaders read it directly, no copies - decided on the heap itself, made now
         // (else right after this, in backend_guest_heap_prepare, still before any game thread). If it fails, copies.
         if (on && heap_dmabuf_wanted()) {
@@ -6223,7 +6244,7 @@ void vk_exec_reset(void) {
     gcopy_gen++;
     gmir_reset();
     if (gmem_buf) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
         bool placed = gmem_placed;
         heap_unmap_placed();
 #endif
@@ -6231,7 +6252,7 @@ void vk_exec_reset(void) {
         vkFreeMemory(g_vk.dev, gmem_mem, NULL);
         gmem_buf = VK_NULL_HANDLE;
         gmem_mem = VK_NULL_HANDLE;
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
         if (placed && !plat_reset_guest(HEAP_BASE, HEAP_BASE + HEAP_MAX)) FATAL("cannot restore the guest heap mapping\n");
         gmem_dmabuf = false;  // (the next boot decides again)
 #endif
@@ -6616,12 +6637,13 @@ static void build_compute(void *arg) {
     int bs = build_begin("pipeline cs", cp->code, 0);
     size_t n = 0;
     uint32_t *spv = vk_glsl_to_spirv(cp->si->msl, STAGE_COMPUTE, "cs", &n);
-    if (!spv) { atomic_store(&cp->p.state, 2); build_end(bs); return; }
+    if (!spv) { release_glsl(cp->si); atomic_store(&cp->p.state, 2); build_end(bs); return; }
     cp->p.nbinds = vk_reflect(spv, n, cp->p.binds, MAX_BIND);
     VkShaderModule m = vk_module(spv, n);
     free(spv);
     if (!m) {
         LOG("[compute] cs %llx: shader module creation failed\n", (unsigned long long)cp->code);
+        release_glsl(cp->si);
         atomic_store(&cp->p.state, 2);
         build_end(bs);
         return;
@@ -6650,6 +6672,7 @@ static void build_compute(void *arg) {
         free(fg);
         LOG("[compute] cs %llx: 1x1x1 workgroups %s\n", (unsigned long long)cp->code, cp->fold_mod ? "packed" : "not packed (they share state)");
     }
+    release_glsl(cp->si);
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
     build_end(bs);
     if (r != VK_SUCCESS) LOG("[compute] cs %llx: pipeline failed: %d\n", (unsigned long long)cp->code, r);
@@ -8795,7 +8818,7 @@ static VkPipeline post_pipeline_kind(const char *fs, int kind, VkFormat dsfmt) {
     return p;
 }
 
-// Post image `i` at w x h (RGBA8, kept until the size changes). 0, 1: SMAA edges / weights, 2: SMAA output,
+// Post image `i` at w x h (RGBA8, kept until the size changes). 0, 1: SMAA edges / weights, 2: SMAA or FXAA output,
 // 3, 4: FSR EASU / RCAS.
 static TexBackend *post_image(int i, uint32_t w, uint32_t h) {
     static TexBackend img[5];
@@ -9040,14 +9063,15 @@ static bool depth_upsample_draw(VkCommandBuffer cb, TexBackend *s, TexBackend *d
     return true;
 }
 
-// The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
-// size in the window (its crop is drawn into the viewport).
+// The view the present samples: the game image, or its anti-aliased (FXAA: one pass, SMAA: three) / upscaled version.
+// ow x oh: the whole image's size in the window (its crop is drawn into the viewport).
 // rcas_present: the present draws the upscaled image 1:1 (no crop), so FSR's sharpen can run in it (*rcas_done false):
 // one pass and one full-window image less (LARECOMP_VK_RCAS_PASS=1: the separate pass anyway).
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, float fy, double ow_d, double oh_d, bool *upscaled,
                                 bool rcas_present, bool *rcas_done) {
     VkImageView v = raw_view(b);
     bool smaa = g_settings.antialias == AA_SMAA;
+    bool fxaa = g_settings.antialias == AA_FXAA;
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
@@ -9057,10 +9081,20 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
     static int rcas_pass = -1;
     if (rcas_pass < 0) rcas_pass = getenv("LARECOMP_VK_RCAS_PASS") && atoi(getenv("LARECOMP_VK_RCAS_PASS"));
     *rcas_done = !(fsr && rcas_present && !rcas_pass);
-    if (!smaa && !fsr) return v;
+    if (!smaa && !fxaa && !fsr) return v;
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
+    if (fxaa) {  // (the PS4's default) FXAA console: one pass, no LUT or stencil image, the image's own size
+        float w = (float)b->width, h = (float)b->height;
+        float m[8] = {1.0f / w, 1.0f / h, w, h};
+        TexBackend *out = post_image(2, b->width, b->height);
+        post_area_w = cw + 64, post_area_h = ch + 64;  // (Dynamic: the contents' part, as SMAA's)
+        VkImageView fi[3] = {v};
+        post_pass(cb, "fxaa.frag", fi, 1, out, m, false);
+        post_area_w = post_area_h = 0;
+        v = post_view(out);
+    }
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
         float w = (float)b->width, h = (float)b->height;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
@@ -9100,10 +9134,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
     vk_frame_resume();
     {
         static uint32_t piw, pih, pow_, poh;
-        static int psm = -1, pfs = -1;
-        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fsr != pfs)
-            LOG("[post] %ux%u%s%s -> %ux%u\n", b->width, b->height, smaa ? " smaa" : "", fsr ? " fsr1" : "", ow, oh);
-        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfs = fsr;
+        static int psm = -1, pfs = -1, pfx = -1;
+        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fxaa != pfx || fsr != pfs)
+            LOG("[post] %ux%u%s%s%s -> %ux%u\n", b->width, b->height, fxaa ? " fxaa" : "", smaa ? " smaa" : "", fsr ? " fsr1" : "",
+                ow, oh);
+        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfx = fxaa; pfs = fsr;
     }
     return v;
 }
@@ -9131,7 +9166,8 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     memcpy(g_vk_scene_uv, pv + 4, sizeof g_vk_scene_uv);
     VkPipeline p = present_pipeline_ex(g_vk.sc_format, !rcas_done);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
+    // (Upscaler Off: nearest, so a lower render stays crisp instead of soft)
+    VkDescriptorImageInfo ii = {vk_default_sampler(g_settings.upscaler != UPSCALE_OFF), src, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     rec_UpdateDescriptorSets(1, &w);
@@ -9523,6 +9559,9 @@ void renderer_interp_replay(void) {
 }
 
 void backend_execute(uint64_t handle) {
+#ifdef __ORBIS__
+    uint64_t cpu_start = plat_thread_cpu_ns();
+#endif
     PROF_T0();
     if (interp_list_submitted(handle)) st_frame_begin = st;  // (frame interpolation: the frame's first list)
     exec_list(handle, 0);
@@ -9532,4 +9571,8 @@ void backend_execute(uint64_t handle) {
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
     if (sync_submit) renderer_flush();
     else renderer_submit();
+#ifdef __ORBIS__
+    uint64_t cpu_end = plat_thread_cpu_ns();
+    if (cpu_end >= cpu_start) stat_list_cpu_ns += cpu_end - cpu_start;
+#endif
 }

@@ -70,6 +70,22 @@ with tempfile.TemporaryDirectory() as directory:
         # (Dynamic was a resolution in older files: it's its own toggle now, over Match display)
         assert f'dynamic_resolution = {int(lines == ["resolution = dynamic"])}\n' in ini.read_text(), (lines, ini.read_text())
         count += 1
+    # Anti-aliasing (Off / FXAA / SMAA: menu and enum order, "smaa" from files before fxaa) and the upscaler's names
+    # Every explicit upscaler must survive a save.
+    default_aa = 'fxaa' if '__ORBIS__' in os.environ.get('CC', '') else 'off'
+    for lines, aa_saved, up_saved in [([], default_aa, None), (['antialias = off'], 'off', None),
+                                      (['antialias = fxaa'], 'fxaa', None), (['antialias = smaa'], 'smaa', None),
+                                      (['antialias = ultra'], 'smaa', None),
+                                      (['antialias = fxaa', 'upscaler = off'], 'fxaa', 'off'),
+                                      (['upscaler = off'], default_aa, 'off'), (['upscaler = bilinear'], default_aa, 'bilinear')]:
+        ini = directory / 'test.ini'
+        ini.write_text('\n'.join(['resolution = 1x'] + lines) + '\n')
+        subprocess.run([str(exe), 'roundtrip'], env=dict(os.environ, LARECOMP_SETTINGS=str(ini)), check=True, capture_output=True)
+        text = ini.read_text()
+        assert f'antialias = {aa_saved}\n' in text, (lines, text)
+        if up_saved:
+            assert f'upscaler = {up_saved}\n' in text, (lines, text)
+        count += 1
     # Shadows (issue #602): Default unless the file says 0.5x, 2x, 3x, 4x or off ("high" from earlier test builds is 2x)
     for lines, saved in [([], 'default'), (['shadows = default'], 'default'), (['shadows = 2x'], '2x'), (['shadows = 3x'], '3x'),
                          (['shadows = 4x'], '4x'), (['shadows = off'], 'off'), (['shadows = 0.5x'], '0.5x'), (['shadows = high'], '2x'), (['shadows = ultra'], 'default')]:

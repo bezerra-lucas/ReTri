@@ -44,9 +44,11 @@ static TouchUi g_touch;  // (touch screens: the start screen's pages)
 #include "imgui_impl_sdl3.h"
 
 extern "C" {
+#ifndef __ORBIS__
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
+#endif
 #include "platform.h"
 #include "platform/ios_sdl.h"  // (iOS: SDL's file dialogs and SDL_OpenURL as the Files app's)
 #if PLAT_TOUCH
@@ -423,6 +425,9 @@ static std::string check_copied_files(const std::string &root) {
         return LN("Wrong version of the game");
     }
     static int want;  // (read with the count: once, not every frame)
+#ifdef __ORBIS__
+    if (file_exists(root + "/romfs.bin")) return "";
+#endif
     if (!file_exists(root + "/romfs/region_common")) return want_files(root + "/exefs"), incomplete(0);
     if (g_romfs_count < 0) {
         want = want_files(root + "/exefs");
@@ -641,12 +646,16 @@ static void prep_progress(int done, int total) {
 static void prepare_shaders(bool background = false) {
     g_prep_skip = 0, g_prep_count = 0, g_prep_frac = 0;
     if (!background) set_job(LN("Preparing shaders"));
+    uint32_t t0 = SDL_GetTicks();
     shader_prep_run((g_root + "/romfs").c_str(), prep_progress, &g_prep_skip);
     g_prep_frac = -1;
+    // (the shader_prep log has the outcome: "fast path: seal valid" or "fast path: no (<why>); full tour")
+    fprintf(stderr, "[launcher] shaders: %u ms\n", SDL_GetTicks() - t0);
 }
 
-// Every later start: the same preparation in the background as soon as the start screen is up (quick: the system's
-// shader caches already hold the compiled code). Only a PLAY before it is done shows its bar (g_prep_wait).
+// Every later start: the same preparation in the background as soon as the start screen is up. With a valid seal
+// (runtime/nvn/shader_prep.h) it only stats the cached SPIR-V and returns at once; a full tour runs here otherwise,
+// but only for a new game / build / translator or a cleared cache.
 static std::atomic<bool> g_bg_prep{false};
 static bool g_prep_wait;
 static void start_background_prep(void) {
@@ -1027,6 +1036,9 @@ static void bg_movie_start(GpuDevice dev, const std::string &path, double from);
 static std::string bg_movie_path(void) {
     return g_root + (game_other() ? "/romfs/region_common/movie/rd000_Title.webm" : "/romfs/region_common/movie/title.webm");
 }
+#ifdef __ORBIS__
+static void load_background(GpuDevice dev) { (void)dev; }
+#else
 static void load_background(GpuDevice dev) {
     std::string path = bg_movie_path();
     AVFormatContext *fmt = NULL;
@@ -1076,6 +1088,7 @@ static void load_background(GpuDevice dev) {
     }
     avformat_close_input(&fmt);
 }
+#endif
 
 // EoW: the title movie plays behind the start screen, as on the game's own title screen. A thread decodes it in a
 // loop, on the clock, and keeps the newest frame (30 a second, 1280x720: the movie is 1080p60, and the start screen
@@ -1097,6 +1110,9 @@ static struct {
 #endif
 } g_mv;
 
+#ifdef __ORBIS__
+static void *bg_movie_thread(void *) { return NULL; }
+#else
 static void *bg_movie_thread(void *) {
     AVFormatContext *fmt = NULL;
     if (avformat_open_input(&fmt, g_mv.path.c_str(), NULL, NULL) < 0) return NULL;
@@ -1151,6 +1167,7 @@ static void *bg_movie_thread(void *) {
     avformat_close_input(&fmt);
     return NULL;
 }
+#endif
 
 static void bg_movie_start(GpuDevice dev, const std::string &path, double from) {
 #ifdef __APPLE__
@@ -2583,10 +2600,16 @@ extern "C" bool launcher_play_prepare(const char *root) {
     // (not ready - no game files, or game code from an older version: the start screen, which rebuilds it, then PLAY)
     if (!check_game_files(g_root).empty()) return false;
     ui_window_init();
+#ifdef __ORBIS__
+    // The system splash covers preparation on a cold cache, so a prepared installation starts directly.
+    prepare_shaders(true);
+    return true;
+#else
     start_background_prep();
     for (int ms = 0; g_bg_prep && ms < 1500; ms += 10) SDL_Delay(10);
     if (g_bg_prep) fprintf(stderr, "[launcher] --play: the shader preparation takes a while: showing its bar\n");
     return !g_bg_prep;
+#endif
 }
 static bool g_autoplay, g_cli_play;  // (PLAY on the first start screen; PLAY once a setup there is done)
 extern "C" void launcher_autoplay(void) { g_autoplay = g_cli_play = true; }

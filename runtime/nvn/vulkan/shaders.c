@@ -75,6 +75,7 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
     size_t n = *nwords, insert = 0, count = 0;
     uint32_t bound = spv[3];
     uint8_t *done = calloc(bound, 1);  // already decorated (glslang does it for what it traces from precise)
+    if (!done) { free(spv); return NULL; }
     for (size_t i = 5; i < n;) {
         uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
         if (!wc) break;
@@ -90,6 +91,7 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
     }
     if (!insert || !count) { free(done); return spv; }
     uint32_t *out = malloc((n + count * 3) * 4);
+    if (!out) { free(done); free(spv); return NULL; }
     memcpy(out, spv, insert * 4);
     size_t o = insert;
     for (size_t i = 5; i < n;) {
@@ -140,22 +142,27 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     if (out) return out;
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
+    if (!comp) return NULL;
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
+    if (!o) return NULL;
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     shaderc_compile_options_set_optimization_level(o, opt ? shaderc_optimization_level_performance
                                                                                   : shaderc_optimization_level_zero);
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
     shaderc_compile_options_release(o);
+    if (!r) return NULL;
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
         static int nlog;
         if (nlog++ < 20) LOG("[shader] %s: GLSL compile failed:\n%s\n%s\n", name, shaderc_result_get_error_message(r), src);
     } else {
         size_t n = shaderc_result_get_length(r);
         out = malloc(n);
-        memcpy(out, shaderc_result_get_bytes(r), n);
-        *nwords = n / 4;
-        if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
-        if (!nocache) cache_store(h, out, *nwords);
+        if (out) {
+            memcpy(out, shaderc_result_get_bytes(r), n);
+            *nwords = n / 4;
+            if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
+            if (out && !nocache) cache_store(h, out, *nwords);
+        }
     }
     shaderc_result_release(r);
     return out;
@@ -519,6 +526,38 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 lobeRGB = max(-hitMin, hitMax);\n"
                "  float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * pc.a.x * nz;\n"
                "  o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "fxaa.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // FXAA 3.11's console preset (Lottes): luma edges, the diagonal gradients pick the edge, clamped to 8 texels,
+        // four taps at 1/3 and 2/3 along it. One pass and no extra image, unlike the three passes and the LUTs of
+        // SMAA 1x - the cheap AA of a 1080p console image. a.xy = texel size, b.xy = size (as rcas.frag's pc).
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform mediump sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "mediump vec3 tap(ivec2 p) { return texelFetch(t, clamp(p, ivec2(0), ivec2(pc.b.xy) - 1), 0).rgb; }\n"
+               "mediump float lum(mediump vec3 c) { return c.g + 0.5 * (c.r + c.b); }\n"
+               "void main() {\n"
+               "  ivec2 ip = ivec2(gl_FragCoord.xy);\n"
+               "  vec3 m = tap(ip);\n"
+               "  vec3 nw = tap(ip + ivec2(-1, -1)), ne = tap(ip + ivec2(1, -1));\n"
+               "  vec3 sw = tap(ip + ivec2(-1, 1)), se = tap(ip + ivec2(1, 1));\n"
+               "  float lM = lum(m), lNW = lum(nw), lNE = lum(ne), lSW = lum(sw), lSE = lum(se);\n"
+               "  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));\n"
+               "  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));\n"
+               "  if (lMax - lMin < max(0.05, lMax * 0.125)) { o = vec4(m, 1.0); return; }\n"
+               "  float dirX = -((lNW + lNE) - (lSW + lSE));\n"
+               "  float dirY =  ((lNW + lSW) - (lNE + lSE));\n"
+               "  float reduce = max((lNW + lNE + lSW + lSE) * (0.25 * 0.125), 1.0 / 128.0);\n"
+               "  float rcp = 1.0 / (min(abs(dirX), abs(dirY)) + reduce);\n"
+               "  vec2 off = clamp(vec2(dirX, dirY) * rcp, vec2(-8.0), vec2(8.0)) * pc.a.xy;\n"  // (texels -> uv: sub-texel
+               "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
+               "  vec3 a = 0.5 * (texture(t, uv + off * (1.0 / 3.0 - 0.5)).rgb + texture(t, uv + off * (2.0 / 3.0 - 0.5)).rgb);\n"
+               "  vec3 b = a * 0.5 + 0.25 * (texture(t, uv - off * 0.5).rgb + texture(t, uv + off * 0.5).rgb);\n"
+               "  float lB = lum(b);\n"
+               "  o = vec4(lB < lMin || lB > lMax ? a : b, 1.0);\n"
                "}\n";
     }
     if (!strcmp(name, "clear.vert")) {

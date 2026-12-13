@@ -1,10 +1,12 @@
 // Output resolution, shared by the Metal and Vulkan backends (each calls output_scale() once per presented frame).
 // Render targets the game sizes for the Switch's 1920x1080 screen are allocated at (sx, sy) times their size; the
 // image is then drawn into (vx, vy, vw, vh) of the window. Video tab "Resolution" (g_settings.res_mode):
-//   Match display  render at the window's own pixel size (default)
+//   Match display  render at the window's own pixel size (the default on a PC; the PS4 defaults to 75% of this)
 //   1x .. 4x       N times the Switch's docked image: 1080 lines x N (wide windows keep their shape: 32:9 at 2x =
 //                  7680 x 2160); capped to the GPU's 16384-pixel texture limit. 1x on an integrated GPU: 720 lines,
-//                  what the game's own scaler picked there (UHD 770); its scaler is off now (see rt_game_dynres)
+//                  what the game's own scaler picked there (UHD 770); its scaler is off now (see rt_game_dynres).
+//                  The PS4's 1x is 1080 lines (g_gpu_integrated is false there): the console's native output, and the
+//                  default. Nothing is resampled at 1080p into 1080p, which is why its upscaler default is Off.
 //   .75x / .50x / .25x  of Match display (scaled up to the window - with MetalFX on macOS when chosen)
 //   Dynamic        Match display, lowered in steps while the GPU can't hold 60 fps and raised again when it can.
 //                  The render targets stay allocated at the Match display size (ax, ay) and the frame is drawn into
@@ -37,9 +39,9 @@ int rt_game_dynres(void) {
 }
 
 // Dynamic resolution: a factor on the Match display scale, from the floor to 1 in coarse 0.1 steps. The floor is the
-// Video tab's Minimum resolution (g_settings.dyn_min): 360, 540 (the default) or 720 render lines - 540 is 0.50 of a
+// Video tab's Minimum resolution (g_settings.dyn_min): 360, 540 or 720 render lines - 540 is 0.50 of a
 // 1080p window and 0.25 at 4K; a display that many lines or fewer: no scaling. It was 540 lines but never under 1/3
-// of the display (issue #205).
+// of the display (issue #205). The PS4's default floor is 720: never below two thirds of its native 1080p.
 // It holds a resolution and changes only when it must: down when 3 of the last 4 half seconds were over budget or
 // they averaged over 95% of it (1 s in a row when frames miss 60 outright), straight to where the last second's frame is predicted to fit with room; up
 // one step after 5 s in a row (no load spikes in it) with that step predicted to fit with room, at least 5 s after the
@@ -327,7 +329,7 @@ static double dyn_fit(double G, double W, double budget) {
 static double dyn_w_at(double f, double W) {
     bool at1 = g_dyn >= 1.0 - 1e-6, to1 = f >= 1.0 - 1e-6;
     if (at1 == to1) return W;
-    bool sharp = g_settings.upscaler != UPSCALE_BILINEAR;
+    bool sharp = g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_METALFX;
     if (to1) return g_w_at1 >= 0 ? g_w_at1 : sharp ? W / 2 : W;
     return g_w_below >= 0 ? g_w_below : sharp ? 2 * W : W;
 }
@@ -1203,6 +1205,14 @@ static double window_shape(double dw, double dh, bool reshape_allowed) {
     return reshape_allowed && fabs(shape - 1.0) > 0.005 ? shape : 1.0;
 }
 
+// The scale of the whole 16:9 image in a dw x dh window (the largest that fits). Within a pixel of 1080p - the PS4's
+// own 1920x1080, whatever the surface rounds it to - it is exactly 1, so the frame never gets a sub-pixel bar from a
+// rounding, and a render at that size is never resampled by a fit of 0.9998.
+static double fit_scale(double dw, double dh) {
+    double fit = fmin(dw / 1920.0, dh / 1080.0);
+    return fit < 1.0 && fit > 1.0 - 1.0 / 1080.0 ? 1.0 : fit;
+}
+
 // The allocation scale (ax x ay of 1920x1080) at a resolution setting `mode` (RES_*; RES_DYNAMIC: its top, Match
 // display) in a dw x dh window: output_scale's, and the menus' sizes for each choice - the start screen's too, before
 // a frame is drawn (it showed the last frame's size there: 0x0). Returns Match display's lines (in units of 1080) when
@@ -1210,7 +1220,7 @@ static double window_shape(double dw, double dh, bool reshape_allowed) {
 static double alloc_scale(int mode, double dw, double dh, double shape, double *ax, double *ay) {
     static double forced = -1;
     if (forced < 0) forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
-    double fit = fmin(dw / 1920.0, dh / 1080.0), h, match = 0;
+    double fit = fit_scale(dw, dh), h, match = 0;
     // (another game: EoW draws its 3D at 1408x792 docked - its level 8 of 1080 - 36 x level lines - and only its 2D
     // at 1080 lines. Scaled by the 2D, the 3D was 792/1080 of the setting: soft at Match display, a 5120x1440 screen
     // got 1056 lines stretched to 1440. Scaled by the 3D, as LA's 1080-line 3D is: Match display puts it at the
@@ -1218,7 +1228,8 @@ static double alloc_scale(int mode, double dw, double dh, double shape, double *
     // own level stays: patched to 0, its other passes stayed sized for 1408x792 - a broken image.)
     double game_3d = game_other() ? 1080.0 / 792.0 : 1.0;
     if (forced > 0) h = forced;
-    else if (mode >= 1 && mode <= 8) h = (mode == 1 && g_gpu_integrated ? 720 / 1080.0 : mode) * game_3d;
+    else if (mode >= 1 && mode <= 8)  // (1x is 720 lines on a PC's integrated GPU only: g_gpu_integrated is false on the PS4)
+        h = (mode == 1 && g_gpu_integrated ? 720 / 1080.0 : mode) * game_3d;
     else {
         // Match display. LARECOMP_MATCH_SCALE=<n> (test): n times the window's pixels, so a small test window gets a
         // large screen's GPU load (2 in 2560x720: a 5120x1440 screen's 3D, Dynamic resolution and all)
@@ -1251,7 +1262,7 @@ void output_scale_size_for(int mode, double dw, double dh, bool reshape_allowed,
 }
 
 void output_scale(double dw, double dh, bool reshape_allowed, double now, double game_ms, double win_ms, OutScale *o) {
-    double fit = fmin(dw / 1920.0, dh / 1080.0);
+    double fit = fit_scale(dw, dh);
     static double wide_test = -1;
     if (wide_test < 0) wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
     double shape = window_shape(dw, dh, reshape_allowed);
