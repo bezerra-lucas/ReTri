@@ -1247,11 +1247,20 @@ static bool recreate_surface(void) {
 
 static void recreate_swapchain(void) {
     rec_drain();  // (every queued present and submission made: the queue is idle for the wait)
+#ifdef __ORBIS__
+    rq_watch("vkDeviceWaitIdle (swapchain recreation)", 0);
+#endif
     vkDeviceWaitIdle(g_vk.dev);
+#ifdef __ORBIS__
+    rq_watch("create_swapchain", 0);
+#endif
 #ifdef __ANDROID__
     if (!recreate_surface()) return;
 #endif
     create_swapchain();
+#ifdef __ORBIS__
+    rq_watch(NULL, 0);
+#endif
 }
 
 // Time this thread spends waiting here - for a frame slot's GPU work, a window image, the presentation engine -

@@ -608,20 +608,21 @@ void rec_QueueSubmit2(const VkSubmitInfo2 *si, uint64_t seq) {
     ENQ_END();
 }
 
-typedef struct { VkSemaphore wait; VkSwapchainKHR swapchain; uint32_t image; } PresentArgs;
+typedef struct { VkSemaphore wait; VkSwapchainKHR swapchain; uint64_t ordinal; uint32_t image; } PresentArgs;
 static void present_run(const void *p) {
     const PresentArgs *a = p;
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &a->wait,
                            .swapchainCount = 1, .pSwapchains = &a->swapchain, .pImageIndices = &a->image};
     uint64_t t0 = NOW();
-    rq_watch("vkQueuePresentKHR", a->image);
+    rq_watch("vkQueuePresentKHR", a->ordinal);  // same count as rec_wait_presents
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     rq_watch(NULL, 0);
     uint64_t dt = NOW() - t0;
     __atomic_fetch_add(&g_vk_frame_waits[2], dt, __ATOMIC_RELAXED);
     if (dt > 250000000) {  // (FIFO waits for the display, a few ms; this long is a stall in the driver or the compositor)
         static int n;
-        if (n++ < 20) LOG("[vk] vkQueuePresentKHR took %llu ms\n", (unsigned long long)(dt / 1000000));
+        if (n++ < 20) LOG("[vk] vkQueuePresentKHR #%llu (image %u) took %llu ms\n",
+                          (unsigned long long)a->ordinal, a->image, (unsigned long long)(dt / 1000000));
     }
     __atomic_fetch_add(&g_vk_frame_waits[3], 1, __ATOMIC_RELAXED);
 #ifdef __ANDROID__
@@ -644,8 +645,7 @@ static void present_run(const void *p) {
     }
 }
 void rec_QueuePresentKHR(VkSemaphore wait, VkSwapchainKHR swapchain, uint32_t image) {
-    PresentArgs a = {wait, swapchain, image};
-    presents_queued++;
+    PresentArgs a = {wait, swapchain, ++presents_queued, image};
     if (on <= 0) {  // (the wait is this thread's: idle for the pacer, as before)
         uint64_t t0 = NOW();
         present_run(&a);

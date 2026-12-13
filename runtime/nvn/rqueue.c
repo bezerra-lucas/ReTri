@@ -128,6 +128,7 @@ typedef struct {
     _Atomic(const char *) what;  // NULL: not waiting
     _Atomic uint64_t since, arg;
     char name[24];
+    _Atomic bool named;
 } Watch;
 static Watch watches[NWATCH];
 static _Atomic int nwatch;
@@ -144,6 +145,7 @@ static Watch *watch_self(void) {
     if (is_render) snprintf(w->name, sizeof w->name, "render thread");
     else if (kt) snprintf(w->name, sizeof w->name, "guest thread %llu", (unsigned long long)kt);
     else snprintf(w->name, sizeof w->name, "host thread #%d", i);
+    atomic_store_explicit(&w->named, true, memory_order_release);
     my_watch = w;
     return w;
 }
@@ -172,6 +174,24 @@ void rq_watch(const char *what, uint64_t arg) {
     atomic_store_explicit(&w->what, what, memory_order_release);
 }
 
+// The short PS4 stall report can run before the full watchdog dump, which matters if the console restarts.
+static void log_waits(const char *pfx, uint64_t now, bool active_only) {
+    int nw = atomic_load(&nwatch);
+    if (nw > NWATCH) nw = NWATCH;
+    for (int i = 0; i < nw; i++) {
+        Watch *w = &watches[i];
+        if (!atomic_load_explicit(&w->named, memory_order_acquire)) continue;
+        const char *what = atomic_load_explicit(&w->what, memory_order_acquire);
+        if (what) {
+            uint64_t since = atomic_load_explicit(&w->since, memory_order_relaxed);
+            uint64_t arg = atomic_load_explicit(&w->arg, memory_order_relaxed);
+            if (atomic_load_explicit(&w->what, memory_order_acquire) != what) continue;
+            LOG("%s %s: waiting on %s (%llu) for %llu ms\n", pfx, w->name, what,
+                (unsigned long long)arg, (unsigned long long)(since < now ? (now - since) / 1000000 : 0));
+        } else if (!active_only) LOG("%s %s: no noted wait\n", pfx, w->name);
+    }
+}
+
 // ---- the queue
 
 // Wait on cv while !ready(arg); guest: give up while the kernel stops the threads. Caller holds the lock. A wait of
@@ -197,10 +217,14 @@ static void wait_until(pthread_cond_t *cv, bool (*ready)(uint64_t), uint64_t arg
         else if (!warned && now - t0 > 2000000000ull) {
             warned = true;
             static int n;
-            if (n++ < 20)
+            if (n++ < 20) {
                 LOG("[rq] %s: waiting %llu ms (queued %llu, done %llu, running %llu, presents pending %d)\n", what,
                     (unsigned long long)((now - t0) / 1000000), (unsigned long long)q_enq, (unsigned long long)q_done,
                     (unsigned long long)q_cur, presents_pending);
+#ifdef __ORBIS__
+                log_waits("[rq] stalled", now, true);
+#endif
+            }
         }
     }
     if (counted) atomic_fetch_sub(&game_waiting, 1);
@@ -510,16 +534,7 @@ static void hang_state(const char *pfx) {
             n += snprintf(b + n, sizeof b - (size_t)n, " %llu:%s", (unsigned long long)q, kind_name[kind_of[q % RQ_HIST] % 5]);
         LOG("%s render queue, last items:%s\n", pfx, b);
     }
-    int nw = atomic_load(&nwatch);
-    if (nw > NWATCH) nw = NWATCH;
-    for (int i = 0; i < nw; i++) {
-        const char *w = atomic_load(&watches[i].what);
-        uint64_t since = atomic_load(&watches[i].since);
-        if (w) LOG("%s %s: waiting on %s (%llu) for %llu ms\n", pfx, watches[i].name, w,
-                   (unsigned long long)atomic_load(&watches[i].arg),
-                   (unsigned long long)(since < now ? (now - since) / 1000000 : 0));
-        else LOG("%s %s: no noted wait\n", pfx, watches[i].name);
-    }
+    log_waits(pfx, now, false);
 }
 
 static _Atomic uint64_t hang_t_start;  // the GPU device setup (rq_hang_watch_start)
