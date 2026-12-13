@@ -9,6 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - PS4: drive the game's display timing from VideoOut vblank events.
 - PS4: report completed display flips alongside submitted frames.
+- PS4: use fixed-width copies when converting complete block-linear texture rows.
+- PS4: use one vectorized comparison for the game's memory compares.
+- PS4: avoid clearing buffers before complete file reads.
+- PS4: omit guest function-entry instrumentation in normal builds.
 - PS4: render the 3D scene at 75% of the display in Auto, with bilinear upscaling.
 
 ### Fixed

@@ -3,7 +3,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HOME/ps4-kit/toolchain/env.sh"
 VERSION="${RETRI_PS4_VERSION:-00.01}"
-B="$PSB/build/retri-ps4"
+VARIANT="${RETRI_PS4_BUILD_VARIANT:-}"
+if [[ "$VARIANT" == *[!a-z0-9-]* ]]; then
+    echo "RETRI_PS4_BUILD_VARIANT must contain only lowercase letters, digits and hyphens" >&2
+    exit 1
+fi
+B="$PSB/build/retri-ps4${VARIANT:+-$VARIANT}"
 [ "${1:-}" = clean ] && rm -rf "$B"
 export PATH="$PSB/host-tools/bin:$PATH"
 need cmake ninja glslangValidator python3

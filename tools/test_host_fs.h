@@ -44,6 +44,7 @@ const char *g_romfs_dir;
 int rt_romfs_files;
 uint64_t rt_romfs_bytes;
 int rt_romfs_missing;
+const char *rt_romfs_other;
 const char *rando_seed_dir(void) { return NULL; }
 bool romfs_layout(const char *p, RomfsLayout *l, char *why, size_t n) { abort(); }
 bool rando_romfs_override(const char *p, char *out, size_t n) { abort(); }
@@ -73,6 +74,8 @@ static GameAddrs test_ga = {  // the 1.0.0 table, with the live save in host mem
 };
 const GameAddrs *g_ga = &test_ga;
 const GameVersion *game_version(void) { return NULL; }
+const char *game_other_release_of(const GameVersion *v) { return NULL; }
+const char *game_romfs_other_release(const GameVersion *v, const char *dir) { return NULL; }
 uint64_t game_romfs_bytes(const GameVersion *v) { return 0; }
 int game_romfs_files(const GameVersion *v) { return 0; }
 GameRomfsCheck *game_romfs_check_begin(const GameVersion *v) { return NULL; }

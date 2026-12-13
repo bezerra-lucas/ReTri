@@ -71,20 +71,31 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
     plat_os_write((uint64_t)(uintptr_t)dst_, n);
     if (g_base_fd >= 0) return pread(g_base_fd, dst_, n, (off_t)off);
     uint8_t *dst = dst_;
-    memset(dst, 0, n);
     uint64_t end = off + n;
-    if (off < ROMFS_DATA_START) memcpy(dst, g_base.header + off, (end < ROMFS_DATA_START ? end : ROMFS_DATA_START) - off);
-    uint64_t ta = g_base.tables_off, tb = ta + g_base.tables_size;
-    if (off < tb && end > ta) {
-        uint64_t a = off > ta ? off : ta, b = end < tb ? end : tb;
-        memcpy(dst + (a - off), g_base.tables + (a - ta), b - a);
-    }
     // the files overlapping [off, end): the first by binary search, then in order
     int lo = 0, hi = g_base.nfiles - 1, first = g_base.nfiles;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
         if (g_base.files[mid].start + g_base.files[mid].size > off) first = mid, hi = mid - 1;
         else lo = mid + 1;
+    }
+    bool direct_read = false;
+#ifdef __ORBIS__
+    // Most reads are fully inside one file. The kernel overwrites the whole output, so
+    // there is no need to zero it first (large streaming reads used two memory passes).
+    if (first < g_base.nfiles) {
+        const RomfsLayoutFile *f = &g_base.files[first];
+        direct_read = off >= f->start && end <= f->start + f->size;
+    }
+#endif
+    if (!direct_read) {
+        memset(dst, 0, n);
+        if (off < ROMFS_DATA_START) memcpy(dst, g_base.header + off, (end < ROMFS_DATA_START ? end : ROMFS_DATA_START) - off);
+        uint64_t ta = g_base.tables_off, tb = ta + g_base.tables_size;
+        if (off < tb && end > ta) {
+            uint64_t a = off > ta ? off : ta, b = end < tb ? end : tb;
+            memcpy(dst + (a - off), g_base.tables + (a - ta), b - a);
+        }
     }
     pthread_mutex_lock(&g_base_lock);
     for (int i = first; i < g_base.nfiles && g_base.files[i].start < end; i++) {
@@ -93,8 +104,13 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
         if (a >= b) continue;
         int fd = base_file_fd(i);
         plat_os_write((uint64_t)(uintptr_t)(dst + (a - off)), b - a);
-        if (fd <= 0 || pread(fd, dst + (a - off), b - a, (off_t)(a - f->start)) != (ssize_t)(b - a)) {
+        ssize_t got = fd > 0 ? pread(fd, dst + (a - off), b - a, (off_t)(a - f->start)) : -1;
+        if (got != (ssize_t)(b - a)) {
             pthread_mutex_unlock(&g_base_lock);
+            if (direct_read) {
+                uint64_t done = got > 0 ? (uint64_t)got : 0;
+                memset(dst + done, 0, n - done);
+            }
             LOG("[fs] can't read %s\n", f->path);
             return -1;
         }

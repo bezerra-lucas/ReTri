@@ -7,19 +7,32 @@
 #include <string.h>
 
 #include "../hle.h"
+#ifdef __ORBIS__
+#include "ps4_kit.h"
+#endif
+
 
 #define P(r) ((void *)(uintptr_t)c->x[r])
 #define CP(r) ((const uint8_t *)(uintptr_t)c->x[r])
 
+#ifndef __ORBIS__
 static int64_t byte_diff(const uint8_t *a, const uint8_t *b) {  // (a and b differ somewhere ahead)
     while (*a == *b) a++, b++;
     return (int64_t)*a - (int64_t)*b;
 }
 
+#endif
+
 void hle_memcpy(Cpu *c) { memmove(P(0), P(1), c->x[2]); }  // (memmove: an overlapping copy behaves as the SDK's)
 void hle_memmove(Cpu *c) { memmove(P(0), P(1), c->x[2]); }
 void hle_memset(Cpu *c) { memset(P(0), (int)(uint8_t)c->x[1], c->x[2]); }
-void hle_memcmp(Cpu *c) { c->x[0] = (uint64_t)(memcmp(P(0), P(1), c->x[2]) ? byte_diff(CP(0), CP(1)) : 0); }
+void hle_memcmp(Cpu *c) {
+#ifdef __ORBIS__
+    c->x[0] = (uint64_t)(int64_t)ps4_kit_memcmp_diff(P(0), P(1), c->x[2]);
+#else
+    c->x[0] = (uint64_t)(memcmp(P(0), P(1), c->x[2]) ? byte_diff(CP(0), CP(1)) : 0);
+#endif
+}
 void hle_bcmp(Cpu *c) { c->x[0] = memcmp(P(0), P(1), c->x[2]) != 0; }
 void hle_strlen(Cpu *c) { c->x[0] = strlen((const char *)P(0)); }
 void hle_strcmp(Cpu *c) {

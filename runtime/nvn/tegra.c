@@ -97,6 +97,24 @@ static inline uint64_t gob_offset(uint32_t xb, uint32_t y, uint32_t z, uint32_t 
     return off;
 }
 
+#ifdef __ORBIS__
+static inline void copy_gob_row(const uint8_t *src, uint8_t *dst, bool to_linear) {
+    // One row of a 64x8 GOB comprises four sectors. Fixed copies become Jaguar's
+    // 128-bit loads and stores instead of four variable-length memcpy calls.
+    if (to_linear) {
+        memcpy(dst,      src,       16);
+        memcpy(dst + 16, src + 32,  16);
+        memcpy(dst + 32, src + 256, 16);
+        memcpy(dst + 48, src + 288, 16);
+    } else {
+        memcpy(dst,       src,      16);
+        memcpy(dst + 32,  src + 16, 16);
+        memcpy(dst + 256, src + 32, 16);
+        memcpy(dst + 288, src + 48, 16);
+    }
+}
+#endif
+
 static void copy_surface(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t hb, uint32_t d, uint32_t bpb,
                          uint32_t bh_log2, uint32_t bd_log2, bool to_linear) {
     uint32_t row_bytes = wb * bpb;
@@ -107,8 +125,18 @@ static void copy_surface(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t
         for (uint32_t y = 0; y < hb; y++) {
             uint8_t *lin = dst + ((uint64_t)z * hb + y) * row_bytes;
             const uint8_t *lin_src = src + ((uint64_t)z * hb + y) * row_bytes;
-            // 16-byte runs are contiguous in both layouts
-            for (uint32_t x = 0; x < row_bytes; x += 16) {
+            uint32_t x = 0;
+#ifdef __ORBIS__
+            const uint32_t full_gobs = row_bytes / 64;
+            const uint64_t gob_stride = 512ull << (bh_log2 + bd_log2);
+            uint64_t offset = gob_offset(0, y, z, width_gobs, bh_log2, bd_log2, blocks_rows);
+            for (uint32_t i = 0; i < full_gobs; i++, x += 64, offset += gob_stride) {
+                if (to_linear) copy_gob_row(src + offset, lin + x, true);
+                else copy_gob_row(lin_src + x, dst + offset, false);
+            }
+#endif
+            // Partial GOBs still copy only the bytes present in the linear row.
+            for (; x < row_bytes; x += 16) {
                 uint32_t n = row_bytes - x < 16 ? row_bytes - x : 16;
                 uint64_t o = gob_offset(x, y, z, width_gobs, bh_log2, bd_log2, blocks_rows);
                 if (to_linear) memcpy(lin + x, src + o, n);

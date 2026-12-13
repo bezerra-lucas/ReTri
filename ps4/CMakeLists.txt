@@ -50,6 +50,13 @@ target_compile_options(eowgame_ps4 PRIVATE
     -O1 -g0 -fno-strict-aliasing -Wno-return-type -Wno-unused-label
     -fvisibility=hidden -mllvm -disable-licm-promotion -Wno-format)
 
+# Function-entry profiling adds a volatile load and a cold call site to every guest function.
+# Keep the option for profiling builds; the normal PS4 build's smaller functions fit better in Jaguar's cache.
+option(RETRI_PS4_FNPROF "Instrument guest function entries for LARECOMP_FNPROF" OFF)
+if(NOT RETRI_PS4_FNPROF)
+    target_compile_definitions(eowgame_ps4 PRIVATE LARECOMP_NO_FNPROF)
+endif()
+
 # ---- Runtime sources
 file(GLOB RT_C_TOP      "${RETRI_ROOT}/runtime/*.c")
 file(GLOB RT_CPP_TOP    "${RETRI_ROOT}/runtime/*.cpp")
