@@ -62,6 +62,7 @@ static uint64_t prof_win, prof_span, prof_wframes;  // (profiling) the window im
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 #ifdef __ORBIS__
 static uint64_t stat_list_cpu_ns;
+static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 #endif
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
@@ -1274,8 +1275,11 @@ const char *renderer_stats(void) {
 #ifdef __ORBIS__
     // Commands run on the game's thread on PS4, so the game CPU counter includes Vulkan translation.
     size_t stats_len = strlen(stats_text);
-    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", command CPU %.1fms", stat_list_cpu_ns / 1e6);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", command CPU %.1fms, staging MB: index %.1f, vertex %.1f, descriptors %.1f, buffer-to-image %.1f",
+             stat_list_cpu_ns / 1e6, stat_index_bytes / 1048576.0, stat_vertex_bytes / 1048576.0,
+             stat_descriptor_bytes / 1048576.0, stat_image_copy_bytes / 1048576.0);
     stat_list_cpu_ns = 0;
+    stat_index_bytes = stat_vertex_bytes = stat_descriptor_bytes = stat_image_copy_bytes = 0;
 #endif
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     {
@@ -4230,7 +4234,14 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
     uint64_t size = si->cbuf_size[k] ? si->cbuf_size[k] : 256;
-    if (!r.addr) return ubo_span(vk_transient_copy(zeros, size, 256), size);
+    if (!r.addr) {
+#ifdef __ORBIS__
+        // Unbound constants always use the same zero bytes, even when several layouts need them.
+        return ubo_span(guest_copy((uintptr_t)zeros, size), size);
+#else
+        return ubo_span(vk_transient_copy(zeros, size, 256), size);
+#endif
+    }
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (size > r.size && r.size) size = r.size;
     if (size < 16) size = 16;
@@ -6230,6 +6241,15 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     return true;
 }
 
+#ifdef __ORBIS__
+static VkSpan guest_vertex_span(Range v, uint64_t need) {
+    VkSpan span = {0};
+    // A binding can span two lazy heap chunks even if this draw reads only its first chunk.
+    if (need && need < v.size && guest_direct(0, v.addr, need, &span.buf, &span.off)) return span;
+    return guest_copy(v.addr, need ? need : 16);
+}
+#endif
+
 static int g_cs_n;  // (compute program table below)
 
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
@@ -6439,6 +6459,9 @@ static void cs_images(VkImageView views[IMG_SLOTS], uint32_t hs[IMG_SLOTS]) {
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[RECOLOUR_TINT_FLOATS], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
+#ifdef __ORBIS__
+    uint64_t start_upload = stat_upload_bytes;
+#endif
     VkWriteDescriptorSet w[MAX_BIND];
     VkDescriptorBufferInfo bi[MAX_BIND];
     VkDescriptorImageInfo ii[MAX_BIND];
@@ -6515,6 +6538,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n].pBufferInfo = &bi[n];
         n++;
     }
+#ifdef __ORBIS__
+    stat_descriptor_bytes += stat_upload_bytes - start_upload;
+#endif
     // dynamic buffers: the offset moves to the bind (the descriptor keeps buffer and range)
     for (int i = 0; i < n; i++)
         if (w[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
@@ -8110,6 +8136,9 @@ static void draw_(CmdRec *r, bool indexed) {
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1);
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
+#ifdef __ORBIS__
+    uint64_t start_upload = stat_upload_bytes;
+#endif
     // ---- indices (copied; the largest index bounds the vertex data copied below)
     uint32_t first = 0, count = (uint32_t)r->x[2], inst, base_inst, max_index = 0;
     int32_t base_vertex = 0;
@@ -8169,6 +8198,10 @@ static void draw_(CmdRec *r, bool indexed) {
         rec_CmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
     }
 
+#ifdef __ORBIS__
+    stat_index_bytes += stat_upload_bytes - start_upload;
+    start_upload = stat_upload_bytes;
+#endif
     // ---- vertex streams: the range this draw can read, copied once per submission
     for (int s = 0; s < 17; s++) {
         if (!(vl.used_streams & (1u << s))) continue;
@@ -8199,6 +8232,9 @@ static void draw_(CmdRec *r, bool indexed) {
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
+#ifdef __ORBIS__
+            else if (!indexed || vl.divisor[s]) sp = guest_vertex_span(v, need);
+#endif
             else sp = guest_copy(v.addr, need ? need : 16);
         }
         VkDeviceSize off = sp.off;
@@ -8207,6 +8243,9 @@ static void draw_(CmdRec *r, bool indexed) {
         rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
     }
 
+#ifdef __ORBIS__
+    stat_vertex_bytes += stat_upload_bytes - start_upload;
+#endif
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
     // ---- draw
     if (!use_index) rec_CmdDraw(cb, count, inst, first, base_inst);
@@ -8300,7 +8339,11 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
-    VkSpan s = vk_transient(out_row * hb * nz, 16);
+    uint64_t bytes = out_row * hb * nz;
+#ifdef __ORBIS__
+    stat_image_copy_bytes += bytes;
+#endif
+    VkSpan s = vk_transient(bytes, 16);
     for (uint32_t z = 0; z < nz; z++)
         for (uint32_t y = 0; y < hb; y++) {
             const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);

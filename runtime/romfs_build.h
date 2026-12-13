@@ -27,6 +27,10 @@ typedef struct {
 // Lays out the RomFS image of the folder `dir`. false = failed (why: a short message).
 bool romfs_layout(const char *dir, RomfsLayout *out, char *why, size_t why_size);
 void romfs_layout_free(RomfsLayout *l);
+#ifdef __ORBIS__
+// Transfer a validated layout from the PS4 launcher to the RomFS service for the first mount.
+void fs_prime_romfs(RomfsLayout *l);
+#endif
 
 // Bytes of file data under dir (the image is about this plus its tables).
 uint64_t romfs_dir_bytes(const char *dir);

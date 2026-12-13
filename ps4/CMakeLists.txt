@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(retri_ps4 C CXX ASM)
+set(RETRI_PS4_VERSION "development" CACHE STRING "Version of the PS4 package")
 
 set(PS4_KIT_NETFS OFF CACHE BOOL "" FORCE)
 include($ENV{HOME}/ps4-kit/ps4-kit.cmake)
@@ -102,6 +103,8 @@ add_executable(retri_ps4
     "${PS4_SYSROOT}/include/volk.c")
 
 add_dependencies(retri_ps4 retri_ps4_includes)
+set_property(SOURCE "${RETRI_ROOT}/runtime/platform/ps4.c" APPEND PROPERTY
+    COMPILE_DEFINITIONS RETRI_PS4_PACKAGE_VERSION="${RETRI_PS4_VERSION}")
 
 target_include_directories(retri_ps4 PRIVATE
     "${RETRI_ROOT}/runtime"

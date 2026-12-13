@@ -14,6 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - PS4: avoid clearing buffers before complete file reads.
 - PS4: omit guest function-entry instrumentation in normal builds.
 - PS4: render the 3D scene at 75% of the display in Auto, with bilinear upscaling.
+- PS4: reuse the startup RomFS walk at the first game mount.
+- PS4: start scanning cosmetic textures after the splash and reuse small vertex ranges and zero uniforms where possible.
+- PS4: log the package version and track where the renderer stages data.
 
 ### Fixed
 - PS4: show a native loading screen until the game or setup screen is visible.

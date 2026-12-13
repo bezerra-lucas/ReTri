@@ -293,6 +293,16 @@ static int want_files(const std::string &exefs) {
     return g_want_files = game_romfs_files(v);
 }
 struct RomfsCheckWalk { GameRomfsCheck *check; size_t base; int odd; const char *game; int copies; };
+static bool check_romfs_file(RomfsCheckWalk *check, const char *rel, uint64_t size, uint64_t *bytes) {
+    if (!strchr(rel, '/') && game_romfs_exefs_copy(check->game, rel, size)) {
+        check->copies++;
+        return false;
+    }
+    if (!game_romfs_check_file(check->check, rel, size, bytes) && check->odd++ < ROMFS_ODD_LOGGED)
+        fprintf(stderr, "[launcher] romfs: not one of the game's files: %s (%llu bytes)\n", rel, (unsigned long long)size);
+    return true;
+}
+
 static int count_files(const std::string &dir, int depth = 0, uint64_t *bytes = NULL, RomfsCheckWalk *check = NULL) {
     DIR *d = depth < 12 ? opendir(dir.c_str()) : NULL;
     if (!d) return 0;
@@ -304,18 +314,13 @@ static int count_files(const std::string &dir, int depth = 0, uint64_t *bytes = 
         if (stat(p.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) n += count_files(p, depth + 1, bytes, check);
         else if (S_ISREG(st.st_mode)) {
-            if (check && depth == 0 && game_romfs_exefs_copy(check->game, e->d_name, (uint64_t)st.st_size)) {
-                check->copies++;
-                continue;
-            }
-            n++;
             uint64_t size = (uint64_t)st.st_size;
-            if (!check) {
+            if (check) {
+                n += check_romfs_file(check, p.c_str() + check->base, size, bytes);
+            } else {
+                n++;
                 if (bytes) *bytes += size;
-            } else if (!game_romfs_check_file(check->check, p.c_str() + check->base, size, bytes) &&
-                       check->odd++ < ROMFS_ODD_LOGGED)
-                fprintf(stderr, "[launcher] romfs: not one of the game's files: %s (%llu bytes)\n", p.c_str() + check->base,
-                        (unsigned long long)st.st_size);
+            }
         }
     }
     closedir(d);
@@ -412,7 +417,7 @@ static std::string version_hint(const std::string &exefs) {
 }
 
 // The copied game files alone ("" = there), without the game code built from them
-static std::string check_copied_files(const std::string &root) {
+static std::string check_copied_files(const std::string &root, RomfsLayout *prepared = NULL) {
     if (!file_exists(root + "/exefs/main")) return LN("No game files yet");
     // another game on the engine (EoW): selected now, so the start screen and its Settings know it (game_other)
     const GameVersion *other = game_version_of(root.c_str()) ? NULL : game_other_of(root.c_str());
@@ -434,7 +439,19 @@ static std::string check_copied_files(const std::string &root) {
         g_romfs_bytes = 0;
         const GameVersion *v = game_version_of(root.c_str());  // (another game: NULL, no file list or totals)
         RomfsCheckWalk check = {game_romfs_check_begin(v), root.size() + strlen("/romfs/"), 0, root.c_str(), 0};
-        g_romfs_count = count_files(root + "/romfs", 0, &g_romfs_bytes, &check);
+        const std::string romfs = root + "/romfs";
+        if (prepared && romfs_layout(romfs.c_str(), prepared, NULL, 0)) {
+            g_romfs_count = 0;
+            for (int i = 0; i < prepared->nfiles; i++) {
+                const RomfsLayoutFile &file = prepared->files[i];
+                const char *rel = file.path + check.base;
+                // Match the setup check's directory depth limit.
+                if (std::count(rel, rel + strlen(rel), '/') < 12)
+                    g_romfs_count += check_romfs_file(&check, rel, file.size, &g_romfs_bytes);
+            }
+        } else {
+            g_romfs_count = count_files(romfs, 0, &g_romfs_bytes, &check);
+        }
         int missing = game_romfs_check_end(check.check);
         g_romfs_missing = missing;
         if (check.copies)
@@ -497,8 +514,8 @@ static std::string other_version_hint(const std::string &app_v, const std::strin
 #endif
 
 // "" = ready to play, else what is wrong
-static std::string check_game_files(const std::string &root) {
-    std::string why = check_copied_files(root);
+static std::string check_game_files(const std::string &root, RomfsLayout *prepared = NULL) {
+    std::string why = check_copied_files(root, prepared);
 #if PLAT_IOS
     if (why.empty() && !gamelib_present(root.c_str()) && !app_fits_files(root + "/exefs", NULL, NULL)) return OTHER_VERSION;
 #endif
@@ -2598,7 +2615,15 @@ extern "C" bool launcher_game_files_ready(const char *root, const char *src) {
 extern "C" bool launcher_play_prepare(const char *root) {
     g_root = root;
     // (not ready - no game files, or game code from an older version: the start screen, which rebuilds it, then PLAY)
+#ifdef __ORBIS__
+    RomfsLayout prepared = {};
+    bool ready = check_game_files(g_root, &prepared).empty();
+    if (ready) fs_prime_romfs(&prepared);
+    romfs_layout_free(&prepared);
+    if (!ready) return false;
+#else
     if (!check_game_files(g_root).empty()) return false;
+#endif
     ui_window_init();
 #ifdef __ORBIS__
     // The system splash covers preparation on a cold cache, so a prepared installation starts directly.

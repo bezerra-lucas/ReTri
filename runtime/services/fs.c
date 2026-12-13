@@ -128,12 +128,20 @@ static void base_close(void) {
     g_base_open = false;
 }
 
+#ifdef __ORBIS__
+void fs_prime_romfs(RomfsLayout *layout) {
+    if (g_base_open || g_base.nfiles || !layout->nfiles) return;
+    g_base = *layout;
+    *layout = (RomfsLayout){0};
+}
+#endif
+
 static void base_open(void) {
     if (g_base_open) return;
     char path[1100], why[256] = "";
     snprintf(path, sizeof path, "%s/region_common", g_romfs_dir);
     struct stat sb;
-    if (stat(path, &sb) == 0 && romfs_layout(g_romfs_dir, &g_base, why, sizeof why)) {
+    if (g_base.nfiles || (stat(path, &sb) == 0 && romfs_layout(g_romfs_dir, &g_base, why, sizeof why))) {
         LOG("[fs] romfs: %d files served from %s\n", g_base.nfiles, g_romfs_dir);
     } else {
         snprintf(path, sizeof path, "%s.bin", g_romfs_dir);  // (an older version's image)

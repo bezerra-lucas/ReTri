@@ -217,10 +217,8 @@ bool romfs_layout(const char *dir, RomfsLayout *out, char *why, size_t why_size)
         Dir *d = l.dirs[i];
         uint8_t *e = dtab + d->off;
         uint32_t parent = d->parent ? d->parent->off : 0, nl = (uint32_t)strlen(d->name);
-        uint32_t sib = EMPTY;
-        if (d->parent)
-            for (int k = 0; k + 1 < d->parent->ndirs; k++)
-                if (d->parent->dirs[k] == d) sib = d->parent->dirs[k + 1]->off;
+        // flatten() emits each directory's children consecutively in sorted order.
+        uint32_t sib = i + 1 < l.nd && l.dirs[i + 1]->parent == d->parent ? l.dirs[i + 1]->off : EMPTY;
         uint32_t h = name_hash(parent, d->name) % nbd;
         put32(e, parent);
         put32(e + 4, sib);
@@ -234,9 +232,8 @@ bool romfs_layout(const char *dir, RomfsLayout *out, char *why, size_t why_size)
     for (int i = 0; i < l.nf; i++) {
         File *f = l.files[i];
         uint8_t *e = ftab + f->off;
-        uint32_t nl = (uint32_t)strlen(f->name), sib = EMPTY;
-        for (int k = 0; k + 1 < f->parent->nfiles; k++)
-            if (f->parent->files[k] == f) sib = f->parent->files[k + 1]->off;
+        uint32_t nl = (uint32_t)strlen(f->name);
+        uint32_t sib = i + 1 < l.nf && l.files[i + 1]->parent == f->parent ? l.files[i + 1]->off : EMPTY;
         uint32_t h = name_hash(f->parent->off, f->name) % nbf;
         put32(e, f->parent->off);
         put32(e + 4, sib);

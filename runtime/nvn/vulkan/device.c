@@ -1844,7 +1844,8 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
 // frame: the number of this present (the game thread's frame when it was queued).
 void backend_present_now(NvnTexture *t, uint64_t frame) {
 #ifdef __ORBIS__
-    if (frame % 30 == 0) recolour_ps4_request();
+    extern int ps4kit_splash_released(void);
+    if (frame % 30 == 0 && ps4kit_splash_released()) recolour_ps4_request();
 #endif
     if (pp_on < 0) pp_on = getenv("LARECOMP_VK_PROF") != NULL;
     if (pp_on) pp_t = SDL_GetTicksNS();

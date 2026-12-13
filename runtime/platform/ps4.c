@@ -328,6 +328,14 @@ void plat_thread_default_core(void) {
 }
 
 // ---- process & logging
+// WSI normally logs to the kit's boot trace. Keep the display measurements with the game's frame
+// times too, including process uptime so a visible-content flip can be timed on the console.
+extern void ps4kit_set_log(void (*log_line)(const char *));
+static void ps4_video_log(const char *line) {
+    ps4_boot_trace(line);
+    LOG("[ps4] t=%.3f %s\n", (double)sceKernelGetProcessTime() / 1e6, line);
+}
+
 void plat_init(void) {
     mkdir("/data/retri", 0777);
     mkdir("/data/retri/save", 0777);
@@ -348,6 +356,8 @@ void plat_init(void) {
     }
     setvbuf(stderr, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
+    LOG("[ps4] package %s\n", RETRI_PS4_PACKAGE_VERSION);
+    ps4kit_set_log(ps4_video_log);
     plat_dmem_aliasing();  // (idempotent; already on from the constructor - see above)
     tracef("[retri] direct memory aliasing %s", g_dmem_aliasing > 0 ? "on" : "refused");
     tracef("[retri] plat_init complete; direct mem=%zu MiB",
