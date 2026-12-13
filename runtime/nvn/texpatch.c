@@ -29,6 +29,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ORBIS__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "../hle.h"
 #include "../input_bind.h"
@@ -68,11 +74,14 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static uint8_t *read_file(const char *p, size_t *len) {
     FILE *f = fopen(p, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    *len = (size_t)ftell(f);
-    fseek(f, 0, SEEK_SET);
+    long end;
+    if (fseek(f, 0, SEEK_END) != 0 || (end = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    *len = (size_t)end;
     uint8_t *d = malloc(*len ? *len : 1);
-    if (fread(d, 1, *len, f) != *len) { free(d); d = NULL; }
+    if (d && fread(d, 1, *len, f) != *len) { free(d); d = NULL; }
     fclose(f);
     return d;
 }
@@ -128,9 +137,11 @@ static void add_ref(int role, int kind, int srgb, uint32_t w, uint32_t h, uint32
     for (int i = 0; i < g_nrefs; i++)  // (the archives share copies of the same textures)
         if (g_refs[i].w == w && g_refs[i].h == h && g_refs[i].size == size && !memcmp(g_refs[i].data, data, size)) return;
     if (g_nrefs == (int)(sizeof g_refs / sizeof *g_refs)) return;
+    uint8_t *copy = malloc(size ? size : 1);
+    if (!copy) return;
     Ref *r = &g_refs[g_nrefs++];
     *r = (Ref){(uint8_t)role, (uint8_t)kind, (uint8_t)srgb, (uint8_t)bhl, (uint16_t)w, (uint16_t)h, (uint16_t)levels, size,
-               malloc(size), ""};
+               copy, ""};
     memcpy(r->data, data, size);
     strlcpy(r->name, name, sizeof r->name);
 }
@@ -163,22 +174,51 @@ static void scan_bntx(const uint8_t *b, size_t len, bool sheet) {
     }
 }
 
-static void scan_sarc(const char *rel) {
-    size_t len;
-    uint8_t *d = read_all(rel, &len);
-    if (!d) return;
-    if (len > 0x20 && !memcmp(d, "SARC", 4) && !memcmp(d + 0x14, "SFAT", 4)) {
-        uint32_t data_off = rd32(d + 0xC);
-        uint16_t n = rd16(d + 0x1A);
-        const uint8_t *ent = d + 0x20, *names = d + 0x20 + 16 * n + 8;  // (SFNT header: 8 bytes)
-        for (uint16_t i = 0; i < n && ent + 16 * (i + 1) <= d + len; i++) {
-            uint32_t attr = rd32(ent + 16 * i + 4), s = rd32(ent + 16 * i + 8), e = rd32(ent + 16 * i + 12);
-            const char *nm = (attr >> 24) ? (const char *)names + (attr & 0xffffff) * 4 : "";
-            if ((const uint8_t *)nm >= d + len || strcmp(nm, "timg/__Combined.bntx") || data_off + e > len) continue;
-            scan_bntx(d + data_off + s, e - s, false);
-        }
+static void scan_sarc_data(const uint8_t *d, size_t len) {
+    if (len <= 0x20 || memcmp(d, "SARC", 4) || memcmp(d + 0x14, "SFAT", 4)) return;
+    uint32_t data_off = rd32(d + 0xC);
+    uint16_t n = rd16(d + 0x1A);
+    size_t names = 0x20 + 16u * n + 8;
+    if (names > data_off || data_off > len) return;
+    static const char member[] = "timg/__Combined.bntx";
+    for (uint16_t i = 0; i < n; i++) {
+        const uint8_t *entry = d + 0x20 + 16u * i;
+        uint32_t attr = rd32(entry + 4), start = rd32(entry + 8), end = rd32(entry + 12);
+        size_t name = names + (attr & 0xffffff) * 4u;
+        if (!(attr >> 24) || name > data_off || data_off - name < sizeof member ||
+            memcmp(d + name, member, sizeof member) || start > end || end > len - data_off) continue;
+        scan_bntx(d + data_off + start, end - start, false);
     }
-    free(d);
+}
+
+static void scan_sarc(const char *rel) {
+#ifdef __ORBIS__
+    // The glyphs occupy a small part of the UI archives. Demand-page the file so startup
+    // doesn't copy unrelated textures into the host heap before parsing the metadata.
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", g_romfs_dir ? g_romfs_dir : "extracted/romfs", rel);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat info;
+        if (fstat(fd, &info) == 0 && info.st_size > 0) {
+            size_t len = (size_t)info.st_size;
+            void *d = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (d != MAP_FAILED) {
+                close(fd);
+                scan_sarc_data(d, len);
+                munmap(d, len);
+                return;
+            }
+        }
+        close(fd);
+    }
+#endif
+    size_t len;
+    uint8_t *data = read_all(rel, &len);
+    if (data) {
+        scan_sarc_data(data, len);
+        free(data);
+    }
 }
 
 // EoW's Pictogram.bffnt: its TGLP's cells (cw x ch, a 1-pixel gap after each; rows from the bottom of the stored
@@ -440,10 +480,12 @@ int texpatch_identify(const NvnTexture *t) {
             return i;
         }
     }
-    if (game_other()) {  // (EoW: its echo and item icons, then its Cosmetics recolours; the rest LA's)
+    if (game_other()) {  // Echo and item recognition is used by the touch controls.
         if (t->depth > 1) return -1;
+#ifndef __ORBIS__
         int ic = eow_icon_identify(t, total);
         if (ic >= 0) return ic;
+#endif
     }
     int rc = recolour_identify(t, total);  // (Cosmetics recolours: identified only, runtime/nvn/recolour.c)
     return rc >= 0 ? TEXPATCH_RECOLOUR_BASE + rc : -1;

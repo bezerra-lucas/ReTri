@@ -2048,9 +2048,11 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     pp_mark(PP_REST);  // (the fps line itself is not counted)
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);
+    extern const char *warp_other_current_level(void);
         if (last_fps_time > 0)
             LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s%s)\n", now, (unsigned long long)frame,
-                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats(), pp_text());
+                frames / (now - last_fps_time), max_gap * 1000.0,
+                game_other() ? warp_other_current_level() : game_level_name(), renderer_stats(), pp_text());
         max_gap = 0;
         frames = 0;
         last_fps_time = now;

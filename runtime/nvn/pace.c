@@ -372,7 +372,7 @@ static bool fast_hold_wanted(float med, int over, int dyn) { return dyn != 2 && 
 // the moment, and the log survives a crash. 0: off. ([slow], slowframe.c, has the frames themselves, its own limit.)
 static void fps_log(uint64_t p, uint64_t tc, uint64_t rc, double gpu_ms, int gameplay) {
     static long every = -1;
-    static uint64_t at, n, over;
+    static uint64_t at, n, over, game_cpu, render_cpu;
     static float ring[120];
     static int nf, ri;
     if (every < 0) {
@@ -385,6 +385,8 @@ static void fps_log(uint64_t p, uint64_t tc, uint64_t rc, double gpu_ms, int gam
     if (!at) { at = now; return; }
     double ms = p / 1e6;
     n++, over += ms > 16.7;
+    game_cpu += tc;
+    render_cpu += rc;
     if (nf < 120) nf++;
     ring[ri] = (float)ms, ri = (ri + 1) % 120;
     if (now - at < (uint64_t)every * 1000000ull) return;
@@ -406,9 +408,9 @@ static void fps_log(uint64_t p, uint64_t tc, uint64_t rc, double gpu_ms, int gam
     LOG("[fps] %.1f fps (%llu frames in %.1f s), median %.1f, p95 %.1f, worst %.1f ms, %llu over 16.7%s: gpu %.1f, game cpu %.1f, "
         "render cpu %.1f ms a frame%s\n", n / secs, (unsigned long long)n, secs, k ? s[k / 2] : 0.0,
         k ? s[k * 95 / 100] : 0.0, k ? s[k - 1] : 0.0, (unsigned long long)over,
-        pace_target_30() ? " (target 30)" : pace_slow ? " (held at 30)" : gameplay ? "" : " (no gameplay)", gpu_ms, tc / 1e6,
-        rc / 1e6, b0 ? b : "");
-    at = now, n = over = 0, nf = 0, last_pipes = pipes, last_pipe_ns = pipe_ns;
+        pace_target_30() ? " (target 30)" : pace_slow ? " (held at 30)" : gameplay ? "" : " (no gameplay)", gpu_ms, game_cpu / (n * 1e6),
+        render_cpu / (n * 1e6), b0 ? b : "");
+    at = now, n = over = game_cpu = render_cpu = 0, nf = 0, last_pipes = pipes, last_pipe_ns = pipe_ns;
 }
 
 void pace_frame(void) {
