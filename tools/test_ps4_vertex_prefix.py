@@ -69,7 +69,14 @@ int main(void) {
     heap_cc = -1;
     assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
     assert(stat_vertex_prefix_tries == 3 && stat_vertex_prefix_hits == 1);
-    puts("PASS: indexed vertex range, chunk boundaries, copy override and fallback");
+    heap_cc = 0;
+    // A zero stride keeps the range small even at the largest signed base vertex.
+    const int32_t last_base = INT32_MAX - UINT16_MAX;
+    assert(ps4_bind_indexed_vertex_prefix(v, 0, last_base, &buf, &off));
+    assert(seen == 2047 + 32);
+    assert(!ps4_bind_indexed_vertex_prefix(v, 0, last_base + 1, &buf, &off));
+    assert(stat_vertex_prefix_tries == 4 && stat_vertex_prefix_hits == 2);
+    puts("PASS: indexed vertex range, chunk boundaries, signed base limits and fallback");
 }
 '''
 build = root / 'build'

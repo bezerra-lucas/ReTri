@@ -6264,7 +6264,7 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     return true;
 }
 
-#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
 static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, int32_t base_vertex, VkBuffer *buf, VkDeviceSize *off) {
     if (!v.addr || !gc_lazy || heap_cc != 0 || gmir_on() || base_vertex < 0 ||
         base_vertex > INT32_MAX - UINT16_MAX) return false;
@@ -8283,7 +8283,7 @@ static void draw_(CmdRec *r, bool indexed) {
             VkBuffer dbuf;
             VkDeviceSize doff;
             bool direct = v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff);
-#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
             if (!direct && indexed && native && r->x[1] == 1 && icount && !vl.divisor[s])
                 direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], base_vertex, &dbuf, &doff);
 #endif
