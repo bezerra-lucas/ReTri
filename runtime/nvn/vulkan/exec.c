@@ -63,6 +63,7 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 #ifdef __ORBIS__
 static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
+static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
 #endif
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
@@ -685,6 +686,15 @@ static bool gwp_on(void) {
 static struct { uint64_t addr, size, seq; VkBuffer buf; VkDeviceSize off; } gwc[GWC_N];
 static int ngwc;
 static bool gwc_find(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
+static bool gwc_usable(const ShaderInfo *si) {
+#ifdef __ORBIS__
+    // With lazy imports the CPU also scans pointer-bearing uniforms for chunks to map.
+    return !gc_lazy || !si->uses_gmem;
+#else
+    (void)si;
+    return true;
+#endif
+}
 static bool gwc_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_VK_GW_COPY"); on = !e || atoi(e) != 0; }
@@ -1280,6 +1290,10 @@ const char *renderer_stats(void) {
              stat_descriptor_bytes / 1048576.0, stat_image_copy_bytes / 1048576.0);
     stat_list_cpu_ns = 0;
     stat_index_bytes = stat_vertex_bytes = stat_descriptor_bytes = stat_image_copy_bytes = 0;
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", compute uniforms: %llu GPU copies, %llu flush waits %.1fms",
+             (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
+    stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
 #endif
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     {
@@ -4335,7 +4349,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         if (src != (const void *)(uintptr_t)r.addr) return ubo_span(vk_transient_copy(src, size, 256), size);
     }
     VkDescriptorBufferInfo gb;
-    if (ngwc && gwc_find(r.addr, size, &gb)) {  // (a storing dispatch's results this submission: the GPU's copy)
+    if (ngwc && gwc_usable(si) && gwc_find(r.addr, size, &gb)) {  // (a storing dispatch's results this submission: the GPU's copy)
         { static int n; if (gw_log(&n)) LOG("[gw] frame %llu fs %016llx: stage %d cb%d %llx+%llu: the GPU's copy of a dispatch's results\n", GW_AT(), stage, k,
                                              (unsigned long long)r.addr, (unsigned long long)size); }
         return gb;
@@ -7014,10 +7028,23 @@ static void gpl_probe(void) {}
 #endif
 
 // (gwc) Where the GPU has [addr, addr + size) after a dispatch stored to it: the shader global memory copies' slot, or
-// the heap import itself; none with the lazy heap chunks (a range can cross them)
+// the heap import itself. On PS4, a small copy can also come from a single imported heap chunk.
 static bool gwc_source(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (addr < HEAP_BASE || !size) return false;
     if (gmir_on()) return gmir_direct(addr, size, buf, off);
+#ifdef __ORBIS__
+    if (gc_lazy) {
+        if (size > g_vk.props.limits.maxUniformBufferRange) return false;
+        const uint64_t heap_offset = addr - HEAP_BASE;
+        const uint64_t chunk = heap_offset >> gc_shift;
+        const uint64_t in_chunk = heap_offset - (chunk << gc_shift);
+        if (chunk >= (uint64_t)gc_n || !gc[chunk].buf || in_chunk >= gc[chunk].size ||
+            size > gc[chunk].size - in_chunk) return false;
+        *buf = gc[chunk].buf;
+        *off = in_chunk;
+        return true;
+    }
+#endif
     if (gc_lazy || !gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
     *buf = gmem_buf, *off = addr - HEAP_BASE;
     return true;
@@ -7032,8 +7059,15 @@ static void gwc_note(VkCommandBuffer cb, uint64_t a, uint64_t n, uint64_t slot_s
     VkDeviceSize so;
     uint64_t m = n;  // (the slot as bound, if the 0x480 bytes past it aren't in the source: binds past it still wait)
     uint64_t seq = vk_pending_seq();
-    for (int j = 0; j < ngwc; j++)  // (a range stored again: the older copy is no longer what the slot holds; an earlier
-        if (gwc[j].addr == a || gwc[j].seq != seq) gwc_drop(j--);  // submission's copies are no use any more)
+    for (int j = 0; j < ngwc; j++) {
+        // A later dispatch can overwrite part of an earlier copy. A larger uniform must then wait for the heap.
+#ifdef __ORBIS__
+        const bool overwritten = a < gwc[j].addr + gwc[j].size && gwc[j].addr < a + n;
+#else
+        const bool overwritten = gwc[j].addr == a;
+#endif
+        if (overwritten || gwc[j].seq != seq) gwc_drop(j--);
+    }
     bool ok = gwc_on() && !g_interp_replaying && ngwc < GWC_N && (gwc_source(a, m, &sb, &so) || (m = slot_size, gwc_source(a, m, &sb, &so)));
     if (!ok) {
         if (getenv("LARECOMP_LOG_GW")) {
@@ -7049,6 +7083,9 @@ static void gwc_note(VkCommandBuffer cb, uint64_t a, uint64_t n, uint64_t slot_s
     VkSpan d = vk_transient(m + 256, 256);
     VkBufferCopy c = {so, d.off + (a & 255), m};
     rec_CmdCopyBuffer(cb, sb, d.buf, 1, &c);
+#ifdef __ORBIS__
+    stat_uniform_copies++;
+#endif
     gwc[ngwc].addr = a, gwc[ngwc].size = m, gwc[ngwc].seq = vk_pending_seq(), gwc[ngwc].buf = d.buf, gwc[ngwc++].off = c.dstOffset;
     { static int nl; if (gw_log(&nl)) LOG("[gw] frame %llu: dispatch cs %llx stored to %llx+%llu: GPU copy %d\n", (unsigned long long)renderer_exec_frame(),
                                          (unsigned long long)st.program->stages[5].code_addr, (unsigned long long)a, (unsigned long long)m, ngwc); }
@@ -7105,7 +7142,7 @@ static void gwp_wait_k(int stage, const ShaderInfo *si, uint32_t kmask, bool no_
         if (!r.addr) continue;
         uint64_t size = r.size ? r.size : si->cbuf_size[k];
         VkDescriptorBufferInfo b;
-        if (!no_copy && gwc_find(r.addr, size, &b)) continue;  // (bound to the GPU's copy: cbuf_info)
+        if (!no_copy && gwc_usable(si) && gwc_find(r.addr, size, &b)) continue;  // (bound to the GPU's copy: cbuf_info)
         if (gwc_on() && gmir_on() && !gmir_overlaps(r.addr, size)) continue;  // (the GPU can't have written it)
         bool hit = gwp_full;
         for (int j = 0; j < ngwp && !hit; j++) hit = r.addr < gwp[j].addr + gwp[j].size && gwp[j].addr < r.addr + size;
@@ -7113,7 +7150,14 @@ static void gwp_wait_k(int stage, const ShaderInfo *si, uint32_t kmask, bool no_
         { static int n; if (gw_log(&n)) LOG("[gw] frame %llu fs %016llx: stage %d cb%d %llx+%llu: written by a dispatch not run yet - waiting\n", GW_AT(), stage, k,
                                              (unsigned long long)r.addr, (unsigned long long)size); }
         wait_why = "uniforms a dispatch writes";
+#ifdef __ORBIS__
+        uint64_t wait_start = plat_now_ns();
+#endif
         renderer_flush();
+#ifdef __ORBIS__
+        stat_uniform_waits++;
+        stat_uniform_wait_ns += plat_now_ns() - wait_start;
+#endif
         gw_inval_done(vk_completed_seq());  // (non-coherent heap: the dispatches' writes, seen by the CPU)
         return;
     }
