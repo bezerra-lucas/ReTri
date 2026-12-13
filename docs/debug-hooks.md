@@ -328,6 +328,7 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_VK_RECORDER` | 0 / 1 | Record Vulkan commands on a separate thread. Default on, except on Mali. |
 | `LARECOMP_VK_PIPELINE_BINARY` | 0 / 1 | Our own pipeline binaries cache. Default on for AMD drivers only. |
 | `LARECOMP_VK_DYN_VERTEX` | 0 | Keep the vertex layout in each pipeline instead of dynamic vertex input. |
+| `LARECOMP_VK_COPY_VERTICES` | 1 | Copy guest vertex and index ranges before drawing. Use as the copy reference in graphics tests. |
 | `LARECOMP_VK_OPT_FS` | 0 / 1 | Run spirv-opt on fragment and compute shaders. Default on for Mali. |
 | `LARECOMP_VK_NO_SPIRV_CACHE` | 1 | Don't use the SPIR-V disk cache. |
 | `LARECOMP_VK_SHADER_STATS` | 0 / 1 | Log each pipeline's driver statistics (registers, spills). |
@@ -342,6 +343,10 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_LOG_SKIPS` | 0 / 1 | Log skipped draws and dispatches and why. |
 | `LARECOMP_VK_DEVLOST_TRACE` | 0 / 1 | Log the steps before a device lost. |
 | `LARECOMP_WRITE_TRACKING` | 0 | Linux: turn off write tracking of guest memory. |
+
+On PS4, build with `-DRETRI_PS4_INDEXED_VERTEX_PREFIX=ON` to test direct bindings for 16-bit indexed draws whose
+vertex ranges fit in one imported heap chunk. The Vulkan log reports how many prefix binds were accepted and how much
+vertex data was staged. Compare the same save and route with the option off.
 
 ## Frame pacing and performance
 

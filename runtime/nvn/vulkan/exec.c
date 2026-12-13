@@ -64,6 +64,9 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
+#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+static uint64_t stat_vertex_prefix_tries, stat_vertex_prefix_hits;
+#endif
 #endif
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
@@ -1294,6 +1297,12 @@ const char *renderer_stats(void) {
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", compute uniforms: %llu GPU copies, %llu flush waits %.1fms",
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
+#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indexed vertex prefixes %llu/%llu bound",
+             (unsigned long long)stat_vertex_prefix_hits, (unsigned long long)stat_vertex_prefix_tries);
+    stat_vertex_prefix_hits = stat_vertex_prefix_tries = 0;
+#endif
 #endif
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     {
@@ -6255,6 +6264,22 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     return true;
 }
 
+#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, int32_t base_vertex, VkBuffer *buf, VkDeviceSize *off) {
+    if (!v.addr || !gc_lazy || heap_cc != 0 || gmir_on() || base_vertex < 0 ||
+        base_vertex > INT32_MAX - UINT16_MAX) return false;
+    // Cover any 16-bit index the GPU can see, even one written after translation. Allow every legal attribute
+    // offset and a whole attribute of up to 32 bytes. guest_direct checks that one imported chunk covers it.
+    uint64_t last = UINT16_MAX + (uint64_t)base_vertex;
+    uint64_t size = last * stride + g_vk.props.limits.maxVertexInputAttributeOffset + 32;
+    if (size >= v.size) return false;
+    stat_vertex_prefix_tries++;
+    bool bound = guest_direct(0, v.addr, size, buf, off);
+    stat_vertex_prefix_hits += bound;
+    return bound;
+}
+#endif
+
 #ifdef __ORBIS__
 static VkSpan guest_vertex_span(Range v, uint64_t need) {
     VkSpan span = {0};
@@ -8257,7 +8282,12 @@ static void draw_(CmdRec *r, bool indexed) {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
-            if (v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff)) {
+            bool direct = v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff);
+#ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
+            if (!direct && indexed && native && r->x[1] == 1 && icount && !vl.divisor[s])
+                direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], base_vertex, &dbuf, &doff);
+#endif
+            if (direct) {
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
