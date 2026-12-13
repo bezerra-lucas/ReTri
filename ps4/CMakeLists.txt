@@ -99,6 +99,7 @@ add_executable(retri_ps4
     ${IMGUI_SRC}
     ${MONO_SRC}
     "${RETRI_ROOT}/runtime/platform/ps4.c"
+    "${CMAKE_CURRENT_LIST_DIR}/fma_ps4.c"
     "${CMAKE_CURRENT_LIST_DIR}/ps4_sdl3_shim.c"
     "${PS4_SYSROOT}/include/volk.c")
 

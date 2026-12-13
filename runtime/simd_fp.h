@@ -175,7 +175,12 @@ SI VT FN(vop)(Cpu *c, int op, VT a, VT b, VT d) {
             r = (VT)FN(vsel)(a < b, x, FN(vsel)(a == b, x | y, y));
         return r;
     }
-    r = FCALC(op, a, b, d, VK);
+#if defined(__ORBIS__) && NB == 32
+    extern vf32 ps4_fma_f32x4(vf32 b, vf32 d, vf32 a);
+    if (op == FOP_MADD) r = ps4_fma_f32x4(b, d, a);
+    else
+#endif
+        r = FCALC(op, a, b, d, VK);
     if (__builtin_expect(__builtin_reduce_or(FBAD(op, r)) != 0, 0)) return FN(vslow)(c, op, a, b, d);
     return r;
 }
