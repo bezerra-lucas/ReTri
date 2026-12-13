@@ -1252,6 +1252,7 @@ static void recreate_swapchain(void) {
 #endif
     vkDeviceWaitIdle(g_vk.dev);
 #ifdef __ORBIS__
+    rq_watch(NULL, 0);
     rq_watch("create_swapchain", 0);
 #endif
 #ifdef __ANDROID__
