@@ -114,6 +114,12 @@ endif()
 set_property(SOURCE "${RETRI_ROOT}/runtime/platform/ps4.c" APPEND PROPERTY
     COMPILE_DEFINITIONS RETRI_PS4_PACKAGE_VERSION="${RETRI_PS4_VERSION}")
 
+option(RETRI_PS4_RENDER_PROFILE "Enable detailed Vulkan profiling for a diagnostic package" OFF)
+if(RETRI_PS4_RENDER_PROFILE)
+    set_property(SOURCE "${RETRI_ROOT}/runtime/platform/ps4.c" APPEND PROPERTY
+        COMPILE_DEFINITIONS RETRI_PS4_RENDER_PROFILE)
+endif()
+
 target_include_directories(retri_ps4 PRIVATE
     "${RETRI_ROOT}/runtime"
     "${RETRI_ROOT}/third_party"

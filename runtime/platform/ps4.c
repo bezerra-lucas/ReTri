@@ -357,6 +357,10 @@ void plat_init(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
     LOG("[ps4] package %s\n", RETRI_PS4_PACKAGE_VERSION);
+#ifdef RETRI_PS4_RENDER_PROFILE
+    if (setenv("LARECOMP_VK_PROF", "1", 1) == 0) LOG("[ps4] detailed Vulkan profiling enabled\n");
+    else LOG("[ps4] could not enable detailed Vulkan profiling\n");
+#endif
     ps4kit_set_log(ps4_video_log);
     plat_dmem_aliasing();  // (idempotent; already on from the constructor - see above)
     tracef("[retri] direct memory aliasing %s", g_dmem_aliasing > 0 ? "on" : "refused");

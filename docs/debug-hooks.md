@@ -348,6 +348,9 @@ On PS4, build with `-DRETRI_PS4_INDEXED_VERTEX_PREFIX=ON` to test direct binding
 vertex ranges fit in one imported heap chunk. The Vulkan log reports how many prefix binds were accepted and how much
 vertex data was staged. Compare the same save and route with the option off.
 
+Build a PS4 diagnostic package with `-DRETRI_PS4_RENDER_PROFILE=ON` for the detailed Vulkan stage timings in
+`eowrecomp.log`. Keep a separate run with profiling off for the frame-rate comparison.
+
 ## Frame pacing and performance
 
 | Variable | Values | What it does |
