@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - PS4: log the package version and track where the renderer stages data.
 - PS4: copy small compute results within imported heap chunks on the GPU when a uniform can use the copy.
 - PS4: run common single-precision vector multiply-adds in AVX, with fused library arithmetic for edge cases.
+- PS4: use vector byte shuffles for ARM table lookups.
 
 ### Fixed
 - PS4: show a native loading screen until the game or setup screen is visible.

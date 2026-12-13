@@ -10,6 +10,10 @@
 #include <fenv.h>
 #include <math.h>
 
+#if defined(__ORBIS__) && defined(__SSSE3__) && defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
+
 #include "cpu.h"
 
 typedef __uint128_t u128;
@@ -671,6 +675,23 @@ SI void sv_fcvtn(Cpu *c, int sz, int part, int odd, int d, int n) {
 
 // TBL / TBX with len+1 table registers
 SI void sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
+#if defined(__ORBIS__) && defined(__SSSE3__) && defined(__SSE4_1__)
+    __m128i indices = (__m128i)c->v[m];
+    __m128i result = _mm_setzero_si128();
+    for (int i = 0; i <= len; i++) {
+        __m128i offset = _mm_sub_epi8(indices, _mm_set1_epi8(16 * i));
+        // Adding 0x70 puts the high bit on every unsigned offset outside 0..15.
+        // PSHUFB zeroes those lanes. In-range lanes keep their index in the low nibble.
+        __m128i control = _mm_adds_epu8(offset, _mm_set1_epi8(0x70));
+        __m128i table = (__m128i)c->v[(n + i) & 31];
+        result = _mm_or_si128(result, _mm_shuffle_epi8(table, control));
+    }
+    if (tbx) {
+        __m128i outside = _mm_adds_epu8(indices, _mm_set1_epi8(128 - 16 * (len + 1)));
+        result = _mm_blendv_epi8(result, (__m128i)c->v[d], outside);
+    }
+    VW(vu8, Q, d, (vu8)result);
+#else
     uint8_t tab[64];
     for (int i = 0; i <= len; i++) memcpy(tab + 16 * i, &c->v[(n + i) & 31], 16);
     u128 idx = c->v[m], o = c->v[d], r = 0;
@@ -679,6 +700,7 @@ SI void sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
         lset(&r, 0, i, k < 16u * (len + 1) ? tab[k] : tbx ? lget(&o, 0, i) : 0);
     }
     c->v[d] = r;
+#endif
 }
 
 // ---- CRC32 / CRC32C (bytes = 1, 2, 4, 8)
