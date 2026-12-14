@@ -21,6 +21,7 @@
 #include "vk.h"
 #include "record.h"
 #include "../renderer.h"
+#include "../rqueue.h"
 #include "../interp.h"
 #include "../hud_stats.h"
 #include "../output_scale.h"
@@ -476,6 +477,41 @@ VkCommandBuffer vk_upload_cmd(void) {
     }
     return s->upload;
 }
+
+#ifdef __ORBIS__
+// Large CPU-decoded textures reuse one staging span. Submit only the upload buffer here: the main buffer,
+// descriptor pools and transient allocations still belong to the pending submission and its timeline value.
+void vk_submit_uploads_now(void) {
+    Sub *s = sub();
+    if (!s->upload_begun) return;
+    static VkFence fence;
+    if (!fence) {
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(g_vk.dev, &fi, NULL, &fence));
+    }
+    vk_full_barrier(s->upload);
+    rec_EndCommandBuffer(s->upload);
+    rec_drain();  // the recorder has ended the buffer and made its prior calls into the queue
+    VkCommandBufferSubmitInfo cb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cb};
+    rq_watch("vkQueueSubmit2 (texture stripes)", 0);
+    VK_CHECK(vkQueueSubmit2(g_vk.queue, 1, &si, fence));
+    uint64_t start = SDL_GetTicksNS();
+    rq_watch("vkWaitForFences (texture stripes)", 0);
+    VkResult result = vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, 10000000000ull);
+    rq_watch(NULL, 0);
+    uint64_t waited = SDL_GetTicksNS() - start;
+    __atomic_fetch_add(&stat_wait_ns, waited, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&cum_wait, waited, __ATOMIC_RELAXED);
+    wait_why = "texture stripes";
+    wait_account(waited);
+    VK_CHECK(result);  // do not overwrite the staging buffer if the upload has not finished
+    VK_CHECK(vkResetFences(g_vk.dev, 1, &fence));
+    pthread_mutex_lock(&seq_lock);
+    s->upload_begun = false;
+    pthread_mutex_unlock(&seq_lock);
+}
+#endif
 
 // LARECOMP_VK_SPLIT_BARRIER=1 (default on Mali): the same barrier in two halves, so that the work after it may start
 // its vertex / tiling stages while the fragment work before it is still running (on a tiler such as Mali an

@@ -689,6 +689,34 @@ static void upload_pending(TexBackend *b) {
                 rec_CmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
 }
 
+#ifdef __ORBIS__
+#define PS4_DECODED_STRIPE_BYTES (8u << 20)
+
+// CPU-decoded BC/ASTC can expand to hundreds of MiB. Decode and transfer whole compressed block rows
+// through one bounded staging span. A final clipped row uses only the texels the destination can hold.
+static void upload_decoded_stripes(TexBackend *b, const FormatInfo *fi, LevelLayout level, const uint8_t *blocks,
+                                   uint32_t layer, uint32_t mip, uint32_t width, uint32_t height, uint32_t texel_bytes) {
+    const uint64_t row_bytes = (uint64_t)level.w * texel_bytes;
+    const uint32_t block_row = fi->bh;
+    const uint32_t blocks_per_stripe = (uint32_t)(PS4_DECODED_STRIPE_BYTES / (row_bytes * block_row));
+    uint32_t stripe_rows = (blocks_per_stripe ? blocks_per_stripe : 1) * block_row;
+    if (stripe_rows > height) stripe_rows = height;
+    VkSpan scratch = vk_transient(row_bytes * stripe_rows, 16);
+    for (uint32_t y = 0; y < height; ) {
+        uint32_t rows = height - y < stripe_rows ? height - y : stripe_rows;
+        const uint8_t *stripe = blocks + (uint64_t)(y / block_row) * level.wb * fi->bpb;
+        if (b->cpu_bc) bc_decode(b->cpu_bc, stripe, level.w, rows, scratch.ptr);
+        else astc_decode_ldr(stripe, level.w, rows, b->astc_bw, b->astc_bh, b->astc_srgb, scratch.ptr);
+        VkBufferImageCopy region = {.bufferOffset = scratch.off, .bufferRowLength = level.w,
+                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
+                                     .imageOffset = {0, (int32_t)y, 0}, .imageExtent = {width, rows, 1}};
+        rec_CmdCopyBufferToImage(vk_upload_cmd(), scratch.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        y += rows;
+        if (y < height) vk_submit_uploads_now();
+    }
+}
+#endif
+
 uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn, prof_tex_watch_skips;
 static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (!t->addr || t->target == 10) return;
@@ -779,7 +807,21 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * brow, src + (uint64_t)y * t->stride, brow);
                 else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, bpb, l.block_height_log2, l.block_depth_log2);
                 if (b->tp > 0) texpatch_apply(b->tp - 1, layer, lv, blocks, l.w, l.h, brow);
-                VkSpan s = vk_transient((uint64_t)l.w * l.h * (b->cpu_bc ? bc_texel_bytes(b->cpu_bc) : 4), 16);
+                const uint32_t texel_bytes = b->cpu_bc ? bc_texel_bytes(b->cpu_bc) : 4;
+                const uint64_t decoded_bytes = (uint64_t)l.w * l.h * texel_bytes;
+#ifdef __ORBIS__
+                if (decoded_bytes > PS4_DECODED_STRIPE_BYTES) {
+                    const uint32_t w = l.w < level_w(b, lv) ? l.w : level_w(b, lv);
+                    const uint32_t h = l.h < level_h(b, lv) ? l.h : level_h(b, lv);
+                    LOG("[vk] PS4 streamed texture: %ux%u -> %ux%u, %s format %#x, decoded %.1f MiB\n",
+                        l.w, l.h, w, h, b->cpu_bc ? "BC" : "ASTC", t->format, decoded_bytes / 1048576.0);
+                    vk_dl_note_upload((void *)b->image, w, h, lv);
+                    upload_decoded_stripes(b, fi, l, blocks, layer, lv, w, h, texel_bytes);
+                    free(blocks);
+                    continue;
+                }
+#endif
+                VkSpan s = vk_transient(decoded_bytes, 16);
                 if (b->cpu_bc) bc_decode(b->cpu_bc, blocks, l.w, l.h, s.ptr);
                 else astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
                 free(blocks);
