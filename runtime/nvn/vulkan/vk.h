@@ -93,6 +93,9 @@ extern VkG g_vk;
 // Work is recorded into the current command buffer; uploads go into a separate one that runs first.
 VkCommandBuffer vk_cmd(void);         // current command buffer (outside any rendering unless exec.c began one)
 VkCommandBuffer vk_upload_cmd(void);  // upload command buffer of the pending submission
+#ifdef __ORBIS__
+void vk_submit_uploads_now(void);  // complete uploads so their staging can be reused within the pending draw
+#endif
 uint64_t vk_pending_seq(void);        // number the pending submission will get
 uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
