@@ -35,6 +35,7 @@
 #include "../../game_addresses.h"
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
+static uint64_t stat_indirect_gpu, stat_indirect_flush;  // (indirect draws: the GPU read the arguments / the CPU did)
 // (the guest heap for shaders in chunks: with the heap import below)
 static uint32_t gc_shift;
 static uint32_t gmem_chunk_shift(void);
@@ -1342,6 +1343,10 @@ const char *renderer_stats(void) {
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", compute uniforms: %llu GPU copies, %llu flush waits %.1fms",
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indirect draws: %llu on the GPU, %llu through the flush",
+             (unsigned long long)stat_indirect_gpu, (unsigned long long)stat_indirect_flush);
+    stat_indirect_gpu = stat_indirect_flush = 0;
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
     size_t group_len = strlen(stats_text);
     snprintf(stats_text + group_len, sizeof stats_text - group_len, ", grouped vertex heap %llu binds, %llu import attempts",
@@ -4467,6 +4472,7 @@ static VkResult host_import_ptr(void *host, uint64_t size, VkBuffer *out_buf, Vk
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |  // (exec.c indirect_gpu: a draw's arguments)
                                       (bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
     VkBuffer buf;
     r = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
@@ -4689,7 +4695,8 @@ static bool guest_heap_dmabuf_try(void) {
                                            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};  // (exec.c indirect_gpu: a draw's arguments)
     const char *pe = getenv("LARECOMP_VK_HEAP_PLACED");
     bool placed = g_vk.map_placed && (!pe || atoi(pe));
     if (!placed && !g_vk.dmabuf) { LOG("[vk] heap as driver memory: no way to map it here\n"); return false; }
@@ -6458,6 +6465,99 @@ static VkSpan guest_vertex_span(Range v, uint64_t need) {
 }
 #endif
 
+// ============================================================ indirect draws (arguments the GPU reads)
+// EoW's culling dispatches write the arguments of ~24 draws a frame (count, instances, first index, base vertex) into
+// the guest heap. The flush path (exec_list's CMD_DRAW_*_INDIRECT) reads them on the CPU once that work has run - a
+// whole-GPU wait per batch after a dispatch - and records a plain draw from the counts. Here the arguments are bound
+// from the heap's import and vkCmdDraw*Indirect reads them on the GPU: the CPU never sees the counts, so there is no
+// wait, and the index scan and the vertex copies those counts bound are skipped too (the draw reads the game's own
+// bindings in place, as renderer.m's indirect_gpu does with the whole heap). The dispatch -> draw dependency is a
+// compute -> DRAW_INDIRECT barrier (indirect_barrier).
+//
+// Everything the flush path stands in for keeps it (indirect_draw_begin answers false):
+//  - arguments, or the index base, outside the guest heap or not inside one imported range;
+//  - a topology the backend expands on the CPU (quads, fans, polygons) or 8-bit indices, which it widens;
+//  - per-instance vertex streams (divisor): how much one run of instances reads is the instance count's, which is the
+//    GPU's now;
+//  - a vertex stream whose bound range isn't inside one imported range;
+//  - a heap whose CPU caches the GPU doesn't snoop on a platform that writes them back by hand (aarch64 Linux): the
+//    write-back over a range the GPU wrote would undo the dispatch. Elsewhere (x86: PS4, desktop) plat_cache_op does
+//    nothing and the memory is coherent;
+//  - frame interpolation, whose replay logs and matches draws by their CPU-side arguments.
+// LARECOMP_INDIRECT_GPU=0: the flush path everywhere; =1: the GPU path wherever the checks hold (as renderer.m's).
+
+// A draw's arguments (VkDrawIndirectCommand / VkDrawIndexedIndirectCommand) in the heap's import, and (indexed) the
+// index buffer's import from its base on (the window the GPU's first index and count pick from).
+typedef struct {
+    VkBuffer abuf;
+    VkDeviceSize aoff;
+    VkBuffer ibuf;
+    VkDeviceSize ioff;
+} IndirectArgs;
+// The arguments are read as they lie in guest memory: NVN's layouts are Vulkan's - elements {count, instances, first
+// index, base vertex, base instance}, arrays {count, instances, first, base instance} - so nothing is rewritten.
+_Static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20, "NVN's elements-indirect arguments are 5 32-bit words");
+_Static_assert(sizeof(VkDrawIndirectCommand) == 16, "NVN's arrays-indirect arguments are 4 32-bit words");
+
+// (indirect_gpu) The check that kept the draw on the flush path, and the index window an indexed one reads from
+// (LARECOMP_LOG_INDIRECT: which draws went to the GPU, and why the others didn't).
+static const char *indirect_why;
+static uint64_t indirect_win;
+
+// The index window's least size: a bind shorter than this (a chunk's last bytes) keeps the flush path.
+#define INDIRECT_INDEX_WINDOW (64ull << 10)
+
+static bool indirect_gpu(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_INDIRECT_GPU");
+        on = e ? atoi(e) != 0 : game_other() != NULL;  // (EoW; as renderer.m)
+        LOG("[vk] indirect draws: %s%s\n", on ? "the GPU reads the arguments (no CPU wait per batch)" : "the flush path (a CPU wait per batch)",
+            e ? " (LARECOMP_INDIRECT_GPU)" : "");
+    }
+    return on;
+}
+// The CPU maintains its caches by hand over a heap the GPU writes without snooping them (aarch64 Linux): the write-back
+// of a range the GPU wrote would undo it, and an indirect draw's arguments are never read by the CPU to invalidate.
+static bool indirect_cache_ok(void) {
+#if defined(__aarch64__) && defined(__linux__)
+    return !heap_noncoherent();
+#else
+    return true;
+#endif
+}
+// The import holding heap address addr, and the bytes it has from there (lazy chunks: its chunk's; else the one heap
+// import). need: false when it has fewer than that. No copy and no vertex cache entry: the GPU's writes are in the
+// heap, a copy of it would hold what was there before a dispatch.
+static bool heap_import_at(uint64_t addr, uint64_t need, VkBuffer *buf, VkDeviceSize *off, uint64_t *left) {
+    if (!addr || addr < HEAP_BASE || addr - HEAP_BASE >= HEAP_MAX || gmir_on()) return false;
+    uint64_t o = addr - HEAP_BASE;
+    if (gc_lazy) {
+        int k = (int)(o >> gc_shift);
+        if (k < 0 || k >= gc_n) return false;
+        if (!gc[k].buf && !gc_import(k)) return false;
+        VkDeviceSize in = (VkDeviceSize)(o - ((uint64_t)k << gc_shift));
+        uint64_t n = gc[k].size > in ? gc[k].size - in : 0;
+        if (!n || need > n) return false;
+        *buf = gc[k].buf, *off = in, *left = n;
+        return true;
+    }
+    if ((!gmem_buf || addr + need > HEAP_BASE + gmem_size) && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
+    if (!gmem_buf || addr + need > HEAP_BASE + gmem_size) return false;
+    *buf = gmem_buf, *off = (VkDeviceSize)o, *left = gmem_size - o;
+    return true;
+}
+// The dispatches recorded since the last flush -> the arguments a draw reads: a compute -> DRAW_INDIRECT dependency for
+// the rest of the batch (cs_since_flush). Emitted before every indirect draw of that batch, so it holds in whichever
+// command buffer the draw lands (begin_pass may submit in chunks).
+static void indirect_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    rec_CmdPipelineBarrier2(cb, &di);
+}
+
 static int g_cs_n;  // (compute program table below)
 
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
@@ -7469,6 +7569,64 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+// (indirect_gpu) Can this draw's arguments be read by the GPU? Fills *ind; false: keep the flush path (the reasons are
+// listed with the helpers above). r: the CMD_DRAW_*_INDIRECT record; d: the draw it would become (the mode is r's).
+static bool indirect_draw_begin(const CmdRec *r, const CmdRec *d, IndirectArgs *ind) {
+    indirect_why = NULL;
+    indirect_win = 0;
+    if (!indirect_gpu()) { indirect_why = "off (LARECOMP_INDIRECT_GPU)"; return false; }
+    if (!gwp_on()) { indirect_why = "no dispatch-results tracking (LARECOMP_VK_GW_WAIT)"; return false; }
+    if (g_interp_replaying || g_interp_log) { indirect_why = "frame interpolation"; return false; }
+    if (!indirect_cache_ok()) { indirect_why = "non-coherent heap, CPU cache maintenance"; return false; }
+    const bool indexed = r->op == CMD_DRAW_ELEMENTS_INDIRECT;
+    uint64_t args = indexed ? r->x[3] : r->x[1];
+    uint64_t ib = indexed ? r->x[2] : 0;
+    if (args < HEAP_BASE || (args & 3) || args - HEAP_BASE + (indexed ? 20 : 16) > HEAP_MAX) {
+        indirect_why = "arguments outside the heap (or 4-byte alignment)";
+        return false;
+    }
+    VkPrimitiveTopology topo;
+    uint8_t cls;
+    if (!topology((uint32_t)d->x[0], &topo, &cls)) {  // (an expanded topology: its counts are the CPU's)
+        indirect_why = "topology expanded on the CPU";
+        return false;
+    }
+    uint64_t left;
+    if (!heap_import_at(args, indexed ? 20 : 16, &ind->abuf, &ind->aoff, &left)) {
+        indirect_why = "arguments not inside one imported range";
+        return false;
+    }
+    if (indexed) {
+        uint32_t isz = r->x[1] == 1 ? 2 : r->x[1] == 2 ? 4 : 0;
+        if (!isz) { indirect_why = "8-bit indices (widened on the CPU)"; return false; }
+        if (ib < HEAP_BASE || (ib & (isz - 1)) || ib - HEAP_BASE >= HEAP_MAX) {
+            indirect_why = "index base outside the heap (or its alignment)";
+            return false;
+        }
+        if (!heap_import_at(ib, 0, &ind->ibuf, &ind->ioff, &left) || left < INDIRECT_INDEX_WINDOW) {
+            indirect_why = "index window smaller than 64 KB";
+            return false;
+        }
+        indirect_win = left;
+    }
+    for (int s = 0; s < 17 && s < st.nstream; s++) {
+        Range v = st.vbuf[s];
+        if (!v.addr) continue;  // (the zero binding: no data)
+        if (!v.size) { indirect_why = "vertex stream with no declared range"; return false; }
+        if (st.stream[s][1]) {  // (per-instance data: how much a run reads is the GPU's instance count)
+            indirect_why = "per-instance vertex stream (divisor)";
+            return false;
+        }
+        VkBuffer vb;
+        VkDeviceSize vo;
+        if (!heap_import_at(v.addr, v.size, &vb, &vo, &left)) {
+            indirect_why = "a vertex stream outside one imported range";
+            return false;
+        }
+    }
+    return true;
+}
+
 // The draw's state as a variant record (shader_prep.h; as renderer.m: both backends record the same lines)
 static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
     memset(r, 0, sizeof *r);
@@ -7826,7 +7984,7 @@ static void snow_cover_check(CmdRec *r, bool indexed, Prog *pr) {
     sc_zn = st.depth_range[0][0], sc_zf = st.depth_range[0][1], sc_dm1 = nvn_depth_mode() == 0;
 }
 
-static void draw_(CmdRec *r, bool indexed);
+static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind);
 // (phones: the HUD at the screen corners, runtime/hle/hud_corners.c) a boxed room's bars, black after the scene composite
 static bool hud_bars_clear(void) {  // (false: not at the window's image yet, e.g. the dungeon title's offscreen text)
     extern bool hud_corners_bars(uint64_t frame, int w, int h, int bar[4]);
@@ -7857,7 +8015,7 @@ static bool hud_bars_clear(void) {  // (false: not at the window's image yet, e.
     return true;
 }
 
-static void draw(CmdRec *r, bool indexed) {
+static void draw(CmdRec *r, bool indexed, const IndirectArgs *ind) {
     {   // Shadows Off (output_scale_shadow_off): nothing is drawn into the game's shadow map
         NvnTexture *d = st.rt.depth;
         if (d && output_scale_shadow_off() &&
@@ -7868,7 +8026,7 @@ static void draw(CmdRec *r, bool indexed) {
     extern bool hud_corners_active(void);
     if (hud_bars && hud_bars_clear()) hud_bars = false;
     wx_composite = wx_mirror = pause_backdrop = false;
-    draw_(r, indexed);
+    draw_(r, indexed, ind);
     hud_bars = (hud_bars || wx_composite || pause_backdrop) && hud_corners_active();
     if (wx_composite) weather_encode();
     PROF_ADD(prof_draw);
@@ -7894,7 +8052,7 @@ static uint16_t stencil_slots_of(const ShaderInfo *fi) {
     }
     return m;
 }
-static void draw_(CmdRec *r, bool indexed) {
+static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { SKIP(SK_NO_PROGRAM); return; }
     ShaderKey vkey = {0}, fkey = {0};
@@ -8399,7 +8557,15 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t snapshot_max = 0;
     bool index_snapshot = false;
 #endif
-    if (!indexed) {
+    if (ind) {
+        // (indirect_gpu) The GPU's first index and count pick the range: the game's own index buffer, read in place
+        // from the heap's import (no scan, no copy - both would need the CPU to see the count).
+        inst = base_inst = 1;
+        if (indexed) {
+            ib.buf = ind->ibuf, ib.off = ind->ioff;
+            itype_vk = (uint32_t)r->x[1] == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        }
+    } else if (!indexed) {
         first = (uint32_t)r->x[1]; base_inst = (uint32_t)r->x[3]; inst = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 1;
         max_index = first + count;
         if (!native) {
@@ -8480,6 +8646,21 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int s = 0; s < 17; s++) {
         if (!(vl.used_streams & (1u << s))) continue;
         VkSpan sp;
+        if (ind && s != ZERO_BINDING) {  // (indirect_gpu) the stream as the game bound it: the GPU's count bounds the
+                                         // range the CPU would copy, so the whole binding is what it must read
+            Range v = st.vbuf[s];
+            VkBuffer dbuf;
+            VkDeviceSize doff;
+            sp.buf = VK_NULL_HANDLE;
+            if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
+            else if (guest_direct(0, v.addr, v.size ? v.size : 16, &dbuf, &doff)) sp.buf = dbuf, sp.off = doff;
+            else sp = guest_copy(v.addr, v.size ? v.size : 16);
+            VkDeviceSize off = sp.off;
+            if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
+            ss.vb[s] = sp.buf; ss.vo[s] = off; ss.vb_known |= 1u << s;
+            rec_CmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
+            continue;
+        }
         if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
@@ -8531,7 +8712,12 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
     // ---- draw
-    if (!use_index) rec_CmdDraw(cb, count, inst, first, base_inst);
+    if (ind) {  // (indirect_gpu) count, instances, first index, base vertex and instance are the GPU's arguments
+        if (cs_since_flush) indirect_barrier(cb);  // (the dispatches that wrote them, before the indirect read)
+        if (indexed) rec_CmdDrawIndexedIndirect(cb, ind->abuf, ind->aoff, 1, (uint32_t)sizeof(VkDrawIndexedIndirectCommand));
+        else rec_CmdDrawIndirect(cb, ind->abuf, ind->aoff, 1, (uint32_t)sizeof(VkDrawIndirectCommand));
+        stat_indirect_gpu++;
+    } else if (!use_index) rec_CmdDraw(cb, count, inst, first, base_inst);
     else rec_CmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     stat_draws++;
     cum_draws++;
@@ -9740,40 +9926,74 @@ static void exec_list(uint64_t handle, int depth) {
             dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]);
             cs_since_flush = true;
             break;
-        case CMD_DRAW_ARRAYS: draw(r, false); break;
-        case CMD_DRAW_ELEMENTS: draw(r, true); break;
+        case CMD_DRAW_ARRAYS: draw(r, false, NULL); break;
+        case CMD_DRAW_ELEMENTS: draw(r, true, NULL); break;
         case CMD_DRAW_ARRAYS_INDIRECT: case CMD_DRAW_ELEMENTS_INDIRECT: case CMD_DISPATCH_INDIRECT: {
             // (EoW; LA has none) The arguments are in GPU memory, often written by a compute dispatch just before:
             // ~24 GPU-culled instanced draws a frame, their instance counts added up by its culling dispatches. They
             // were dropped here, as on Metal before renderer.m's fix (the town's lighting flickered). As renderer.m's
             // CPU path: once the GPU work before is done (one flush per batch after a dispatch), the arguments are
             // read and drawn as a plain draw. The flush also gives the plain draws after it the dispatches' results
-            // (their uniforms are copied at record time: cbuf_info). Layouts: elements {count, instances, first
-            // index, base vertex, base instance}, arrays {count, instances, first, base instance}, dispatch {x, y, z}.
+            // (their uniforms are copied at record time: cbuf_info, which gwp_wait covers). Layouts: elements {count,
+            // instances, first index, base vertex, base instance}, arrays {count, instances, first, base instance},
+            // dispatch {x, y, z}.
+            // (indirect_gpu, renderer.m's) The draws' arguments are read by the GPU instead (vkCmdDraw*Indirect from
+            // the heap's import): no flush, and nothing of the draw waited for or copied on the CPU. indirect_draw_begin
+            // says whether this one can be, and the flush path below stays for the rest.
             uint64_t args = r->op == CMD_DRAW_ELEMENTS_INDIRECT ? r->x[3] : r->op == CMD_DRAW_ARRAYS_INDIRECT ? r->x[1] : r->x[0];
             if (!args) break;
             if (r->op == CMD_DISPATCH_INDIRECT && g_interp_replaying) break;
+            if (r->op == CMD_DISPATCH_INDIRECT) {  // (a grid the CPU needs: the flush path)
+                if (cs_since_flush && !g_interp_replaying) {
+                    wait_why = "indirect arguments";
+                    renderer_flush();
+                    gw_inval_done(vk_completed_seq());  // (non-coherent heap: the dispatches' writes, seen by the CPU)
+                }
+                const uint32_t *a = (const uint32_t *)(uintptr_t)args;
+                if (a[0] && a[1] && a[2]) dispatch_compute(a[0], a[1], a[2]), cs_since_flush = true;
+                break;
+            }
+            // The draw the arguments would make, before their counts are known (7: a count, not the full-screen
+            // heuristics' 6-vertex quad; 2 instances: a run, not the level's model)
+            CmdRec d = *r;
+            IndirectArgs ind;
+            memset(&ind, 0, sizeof ind);
+            if (r->op == CMD_DRAW_ELEMENTS_INDIRECT) {
+                d.op = CMD_DRAW_ELEMENTS;
+                d.x[2] = 7, d.x[3] = r->x[2], d.x[4] = 0, d.x[5] = 0, d.x[6] = 2;
+            } else {
+                d.op = CMD_DRAW_ARRAYS;
+                d.x[1] = 0, d.x[2] = 7, d.x[3] = 0, d.x[4] = 2;
+            }
+            {
+                static int on = -1, n;
+                if (on < 0) on = getenv("LARECOMP_LOG_INDIRECT") != NULL;
+                if (indirect_draw_begin(r, &d, &ind)) {
+                    if (on && n++ < 40)
+                        LOG("[indirect] GPU: args %llx, index window %llu bytes%s (frame %llu)\n", (unsigned long long)args,
+                            (unsigned long long)indirect_win, indirect_win ? "" : " (arrays)",
+                            (unsigned long long)renderer_exec_frame());
+                    draw(&d, r->op == CMD_DRAW_ELEMENTS_INDIRECT, &ind);
+                    break;
+                }
+                if (on && n++ < 40)  // (which check kept it on the flush path)
+                    LOG("[indirect] flush path: %s (frame %llu)\n", indirect_why ? indirect_why : "?", (unsigned long long)renderer_exec_frame());
+            }
             if (cs_since_flush && !g_interp_replaying) {
                 wait_why = "indirect arguments";
                 renderer_flush();
                 gw_inval_done(vk_completed_seq());  // (non-coherent heap: the dispatches' writes, seen by the CPU)
             }
             const uint32_t *a = (const uint32_t *)(uintptr_t)args;
-            if (r->op == CMD_DISPATCH_INDIRECT) {
-                if (a[0] && a[1] && a[2]) dispatch_compute(a[0], a[1], a[2]), cs_since_flush = true;
-                break;
-            }
-            CmdRec d = *r;
             if (r->op == CMD_DRAW_ELEMENTS_INDIRECT) {
                 uint32_t isz = r->x[1] == 0 ? 1 : r->x[1] == 1 ? 2 : 4;
-                d.op = CMD_DRAW_ELEMENTS;
                 d.x[0] = r->x[0], d.x[1] = r->x[1], d.x[2] = a[0], d.x[3] = r->x[2] + (uint64_t)a[2] * isz;
                 d.x[4] = (uint64_t)(int64_t)(int32_t)a[3], d.x[5] = a[4], d.x[6] = a[1];
             } else {
-                d.op = CMD_DRAW_ARRAYS;
                 d.x[0] = r->x[0], d.x[1] = a[2], d.x[2] = a[0], d.x[3] = a[3], d.x[4] = a[1];
             }
-            if (a[0] && a[1]) draw(&d, r->op == CMD_DRAW_ELEMENTS_INDIRECT);
+            stat_indirect_flush++;
+            if (a[0] && a[1]) draw(&d, r->op == CMD_DRAW_ELEMENTS_INDIRECT, NULL);
             break;
         }
         case CMD_CLEAR_BUFFER: {  // (address, size, 32-bit value; EoW resets its culling counters with it): in order

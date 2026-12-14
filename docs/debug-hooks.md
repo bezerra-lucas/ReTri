@@ -330,6 +330,8 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_VK_DYN_VERTEX` | 0 | Keep the vertex layout in each pipeline instead of dynamic vertex input. |
 | PS4 build option `RETRI_PS4_CONTIGUOUS_VERTEX_HEAP` | OFF, ON | Opt into 64 MiB heap mappings and try a single Vulkan binding when vertex or index data crosses a 16 MiB chunk. Groups that cannot be allocated or imported use the existing per-chunk and copy paths. Compare `grouped vertex heap` and `staging MB` in the renderer log. |
 | `LARECOMP_VK_COPY_VERTICES` | set | Copy guest vertex and index ranges before drawing. Any value enables this reference path. |
+| `LARECOMP_INDIRECT_GPU` | 0 / 1 | Draw with the counts a compute dispatch produced from the GPU's own arguments (`vkCmdDraw*Indirect` on the guest heap) instead of reading them on the CPU after a flush. Default on for EoW, as on Metal; the log's `indirect draws: N on the GPU, M through the flush` per interval says which path each took. |
+| `LARECOMP_LOG_INDIRECT` | 1 | Log which check keeps each indirect draw on the flush path (first 40). |
 | `LARECOMP_VK_OPT_FS` | 0 / 1 | Run spirv-opt on fragment and compute shaders. Default on for Mali. |
 | `LARECOMP_VK_NO_SPIRV_CACHE` | 1 | Don't use the SPIR-V disk cache. |
 | `LARECOMP_VK_SHADER_STATS` | 0 / 1 | Log each pipeline's driver statistics (registers, spills). |

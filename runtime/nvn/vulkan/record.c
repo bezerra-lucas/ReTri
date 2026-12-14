@@ -815,6 +815,33 @@ void rec_CmdDrawIndexed(VkCommandBuffer cb, uint32_t count, uint32_t inst, uint3
     commit();
     ENQ_END();
 }
+// (indirect draws, exec.c indirect_gpu) the arguments stay in the guest heap's import: no copy, the GPU reads them
+CMD_ARGS(CmdDrawIndirect, VkBuffer buf; VkDeviceSize off; uint32_t count; uint32_t stride;)
+static void CmdDrawIndirect_run(const void *p) {
+    const CmdDrawIndirectArgs *a = p;
+    if (!draw_dropped()) vkCmdDrawIndirect(a->cb, a->buf, a->off, a->count, a->stride);
+}
+void rec_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count, uint32_t stride) {
+    CmdDrawIndirectArgs a = {cb, buf, off, count, stride};
+    if (on <= 0) { CmdDrawIndirect_run(&a); return; }
+    ENQ_T0();
+    *(CmdDrawIndirectArgs *)push(CmdDrawIndirect_run, sizeof a, 0) = a;
+    commit();
+    ENQ_END();
+}
+CMD_ARGS(CmdDrawIndexedIndirect, VkBuffer buf; VkDeviceSize off; uint32_t count; uint32_t stride;)
+static void CmdDrawIndexedIndirect_run(const void *p) {
+    const CmdDrawIndexedIndirectArgs *a = p;
+    if (!draw_dropped()) vkCmdDrawIndexedIndirect(a->cb, a->buf, a->off, a->count, a->stride);
+}
+void rec_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, uint32_t count, uint32_t stride) {
+    CmdDrawIndexedIndirectArgs a = {cb, buf, off, count, stride};
+    if (on <= 0) { CmdDrawIndexedIndirect_run(&a); return; }
+    ENQ_T0();
+    *(CmdDrawIndexedIndirectArgs *)push(CmdDrawIndexedIndirect_run, sizeof a, 0) = a;
+    commit();
+    ENQ_END();
+}
 
 // ---- arrays: the packet's arguments, then the array(s) after them
 CMD_ARGS(CmdBindVertexBuffers, uint32_t first, n;)  // then VkBuffer[n], VkDeviceSize[n]
