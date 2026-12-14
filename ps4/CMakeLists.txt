@@ -105,6 +105,13 @@ add_executable(retri_ps4
 
 add_dependencies(retri_ps4 retri_ps4_includes)
 
+option(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP "Test in-place vertex and index bindings across heap chunks" OFF)
+if(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+    set_property(SOURCE
+        "${RETRI_ROOT}/runtime/platform/ps4.c" "${RETRI_ROOT}/runtime/nvn/vulkan/exec.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+endif()
+
 option(RETRI_PS4_INDEXED_VERTEX_PREFIX "Test direct bindings for bounded indexed vertex streams" OFF)
 if(RETRI_PS4_INDEXED_VERTEX_PREFIX)
     set_property(SOURCE "${RETRI_ROOT}/runtime/nvn/vulkan/exec.c" APPEND PROPERTY

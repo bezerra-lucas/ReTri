@@ -56,6 +56,11 @@ uint64_t plat_place_guest(uint64_t size);
 // Make sure [addr, addr+size) inside the guest window is backed (before the OS itself writes there, e.g.
 // file reads); a no-op where the whole window is backed from the start.
 void plat_commit(uint64_t addr, uint64_t size);
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+#define PLAT_PS4_VERTEX_HEAP_GROUP (64ull << 20)
+// Whether the aligned group at this guest heap offset has one direct-memory mapping.
+bool plat_ps4_vertex_heap_grouped(uint64_t offset);
+#endif
 // In-place reboot: every page of [lo, hi) back to zero (and unbacked), the window still claimed.
 bool plat_reset_guest(uint64_t lo, uint64_t hi);
 // Pages of [addr, addr+size) in the guest window the CPU wrote since the last call over them (write tracking: Windows

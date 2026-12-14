@@ -64,6 +64,9 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+static uint64_t stat_vertex_heap_tries, stat_vertex_heap_hits;
+#endif
 #ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
 static uint64_t stat_vertex_prefix_tries, stat_vertex_prefix_hits, stat_vertex_index_snapshots;
 #endif
@@ -1297,6 +1300,12 @@ const char *renderer_stats(void) {
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", compute uniforms: %llu GPU copies, %llu flush waits %.1fms",
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+    size_t group_len = strlen(stats_text);
+    snprintf(stats_text + group_len, sizeof stats_text - group_len, ", grouped vertex heap %llu binds, %llu import attempts",
+             (unsigned long long)stat_vertex_heap_hits, (unsigned long long)stat_vertex_heap_tries);
+    stat_vertex_heap_hits = stat_vertex_heap_tries = 0;
+#endif
 #ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
     stats_len = strlen(stats_text);
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indexed vertex prefixes %llu/%llu bound",
@@ -6234,6 +6243,35 @@ static bool iv_find(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *o
     return false;
 }
 
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+static struct { VkBuffer buf; VkDeviceMemory mem; bool refused; } vertex_heap[HEAP_MAX / PLAT_PS4_VERTEX_HEAP_GROUP];
+
+// The shader heap stays in 16 MiB chunks. Bind a larger view of the same coherent pages only when a
+// vertex or index range crosses a chunk boundary and Orbis backed the group with one mapping.
+static bool ps4_vertex_heap_direct(uint64_t offset, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    const uint64_t group_size = PLAT_PS4_VERTEX_HEAP_GROUP;
+    const uint64_t group = offset / group_size;
+    const uint64_t in_group = offset % group_size;
+    const uint64_t heap = gmem_heap_size();
+    if (heap_cc != 0 || !size || offset >= heap || size > heap - offset || size > group_size - in_group ||
+        !plat_ps4_vertex_heap_grouped(group * group_size)) return false;
+
+    if (!vertex_heap[group].buf) {
+        if (vertex_heap[group].refused) return false;
+        stat_vertex_heap_tries++;
+        if (!host_import(group * group_size, group_size, &vertex_heap[group].buf, &vertex_heap[group].mem, false)) {
+            vertex_heap[group].refused = true;
+            return false;
+        }
+    }
+    if (heap_cc != 0) return false;
+    *buf = vertex_heap[group].buf;
+    *off = in_group;
+    stat_vertex_heap_hits++;
+    return true;
+}
+#endif
+
 static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
 static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {  // kind: 0 vertex, 1 index (bind_note)
     if (g_interp_replaying && addr >= HEAP_BASE && iv_find(addr, size, buf, off)) return true;
@@ -6249,9 +6287,16 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     if (gmir_on()) return gmir_direct(addr, size, buf, off);  // (else copied)
     if (gc_lazy) {
         uint64_t o = addr - HEAP_BASE;
-        if (!size || o + size > HEAP_MAX) return false;
+        if (!size || o >= HEAP_MAX || size > HEAP_MAX - o) return false;
         int k = (int)(o >> gc_shift);
-        if ((int)((o + size - 1) >> gc_shift) != k || !gmem_covers(o, size)) return false;  // (crossing chunks: copied)
+        if ((int)((o + size - 1) >> gc_shift) != k) {
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+            return ps4_vertex_heap_direct(o, size, buf, off);
+#else
+            return false;  // crosses an imported chunk: copy
+#endif
+        }
+        if (!gmem_covers(o, size)) return false;
         if (vcache_lookup(addr, size, buf, off)) return true;
         heap_clean(addr, size);
         *buf = gc[k].buf;
@@ -6357,6 +6402,15 @@ void vk_exec_reset(void) {
         if (gc[k].buf) { vkDestroyBuffer(g_vk.dev, gc[k].buf, NULL); vkFreeMemory(g_vk.dev, gc[k].mem, NULL); }
         memset(&gc[k], 0, sizeof gc[k]);
     }
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+    for (size_t i = 0; i < sizeof vertex_heap / sizeof vertex_heap[0]; i++) {
+        if (vertex_heap[i].buf) {
+            vkDestroyBuffer(g_vk.dev, vertex_heap[i].buf, NULL);
+            vkFreeMemory(g_vk.dev, vertex_heap[i].mem, NULL);
+        }
+    }
+    memset(vertex_heap, 0, sizeof vertex_heap);
+#endif
     gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
     if (gc_miss) { memset(gc_miss, 0, sizeof(uint32_t) * GC_MAX); memset(gc_miss + GC_MAX, 0xFF, sizeof(uint32_t) * GC_MAX); }

@@ -90,10 +90,43 @@ static uint64_t g_lo, g_hi;
 static _Atomic uint8_t g_commit_bits[(PS4_COMMIT_PAGES + 7) / 8];
 static pthread_mutex_t g_commit_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_commit_bytes, g_heap_bytes;
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+_Static_assert(HEAP_MAX % PLAT_PS4_VERTEX_HEAP_GROUP == 0 && HEAP_MAX / PLAT_PS4_VERTEX_HEAP_GROUP <= 64,
+               "vertex heap group bitmap");
+_Static_assert(PLAT_PS4_VERTEX_HEAP_GROUP % PS4_HEAP_CHUNK == 0, "vertex heap group alignment");
+static _Atomic uint64_t g_grouped_vertex_heap;
+
+bool plat_ps4_vertex_heap_grouped(uint64_t offset) {
+    if (offset >= HEAP_MAX || offset % PLAT_PS4_VERTEX_HEAP_GROUP) return false;
+    return (atomic_load_explicit(&g_grouped_vertex_heap, memory_order_acquire) >>
+            (offset / PLAT_PS4_VERTEX_HEAP_GROUP)) & 1u;
+}
+#endif
 
 static bool page_is_committed(uint64_t addr) {
     uint64_t page = (addr - g_lo) / PS4_COMMIT_PAGE;
     return atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed) & (1u << (page & 7));
+}
+
+static bool map_guest_run(uint64_t base, uint64_t len, uint64_t align, off_t dmem_total, bool quiet) {
+    off_t phys = 0;
+    int32_t r = ps4_sceKernelAllocateDirectMemory(0, dmem_total, len, align, PS4_WB_ONION, &phys);
+    if (r != 0) {
+        if (!quiet)
+            tracef("[retri] sceKernelAllocateDirectMemory(%llu) failed: 0x%x", (unsigned long long)len, (unsigned)r);
+        return false;
+    }
+    void *va = (void *)(uintptr_t)base;
+    r = ps4_sceKernelMapDirectMemory(&va, len, PS4_PROT_GUEST, PS4_MAP_FIXED, phys, PS4_COMMIT_PAGE);
+    if (r != 0 || va != (void *)(uintptr_t)base) {
+        if (!quiet)
+            tracef("[retri] sceKernelMapDirectMemory(%p, %llu) failed: 0x%x",
+                   (void *)(uintptr_t)base, (unsigned long long)len, (unsigned)r);
+        if (r == 0) ps4_sceKernelMunmap(va, len);
+        ps4_sceKernelReleaseDirectMemory(phys, len);
+        return false;
+    }
+    return true;
 }
 
 static bool commit_range_locked(uint64_t start, uint64_t end) {
@@ -111,24 +144,23 @@ static bool commit_range_locked(uint64_t start, uint64_t end) {
                 start += step;
         }
 
+        bool grouped = false;
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+        const uint64_t group_size = PLAT_PS4_VERTEX_HEAP_GROUP;
+        const uint64_t group_end = base + group_size;
+        if (in_heap && (base - heap_start) % group_size == 0 && group_end <= end && group_end <= heap_end) {
+            // Orbis imports must fit one direct mapping. Group only chunks this call would commit anyway.
+            uint64_t addr = start;
+            while (addr < group_end && !page_is_committed(addr)) addr += PS4_HEAP_CHUNK;
+            if (addr == group_end && map_guest_run(base, group_size, step, dmem_total, true)) {
+                grouped = true;
+                start = group_end;
+            }
+        }
+#endif
         const uint64_t len = start - base;
-        off_t phys = 0;
-        int32_t r = ps4_sceKernelAllocateDirectMemory(0, dmem_total, len, step, PS4_WB_ONION, &phys);
-        if (r != 0) {
-            tracef("[retri] sceKernelAllocateDirectMemory(%llu) failed: 0x%x",
-                   (unsigned long long)len, (unsigned)r);
-            return false;
-        }
-        void *va = (void *)(uintptr_t)base;
-        r = ps4_sceKernelMapDirectMemory(&va, len, PS4_PROT_GUEST, PS4_MAP_FIXED, phys, PS4_COMMIT_PAGE);
-        if (r != 0 || va != (void *)(uintptr_t)base) {
-            tracef("[retri] sceKernelMapDirectMemory(%p, %llu) failed: 0x%x",
-                   (void *)(uintptr_t)base, (unsigned long long)len, (unsigned)r);
-            if (r == 0) ps4_sceKernelMunmap(va, len);
-            ps4_sceKernelReleaseDirectMemory(phys, len);
-            return false;
-        }
-        memset(va, 0, len);
+        if (!grouped && !map_guest_run(base, len, step, dmem_total, false)) return false;
+        memset((void *)(uintptr_t)base, 0, len);
         for (uint64_t addr = base; addr < start; addr += PS4_COMMIT_PAGE) {
             const uint64_t page = (addr - g_lo) / PS4_COMMIT_PAGE;
             const uint8_t bits = atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed);
@@ -136,6 +168,12 @@ static bool commit_range_locked(uint64_t start, uint64_t end) {
         }
         atomic_fetch_add_explicit(&g_commit_bytes, len, memory_order_relaxed);
         if (in_heap) atomic_fetch_add_explicit(&g_heap_bytes, len, memory_order_relaxed);
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+        if (grouped) {
+            uint64_t bit = UINT64_C(1) << ((base - heap_start) / PLAT_PS4_VERTEX_HEAP_GROUP);
+            atomic_fetch_or_explicit(&g_grouped_vertex_heap, bit, memory_order_release);
+        }
+#endif
     }
     return true;
 }
@@ -162,6 +200,9 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     memset(g_commit_bits, 0, sizeof g_commit_bits);
     atomic_store(&g_commit_bytes, 0);
     atomic_store(&g_heap_bytes, 0);
+#ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
+    atomic_store(&g_grouped_vertex_heap, 0);
+#endif
     tracef("[retri] reserved guest window %llx-%llx (%llu MiB)",
                    (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(size >> 20));
     return true;
