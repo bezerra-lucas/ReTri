@@ -23,7 +23,9 @@ for lib in avformat avcodec swscale swresample avutil; do
     fi
 done
 
-ps4_cmake -S "$HERE" -B "$B" -G Ninja -DRETRI_PS4_VERSION="$VERSION" > "$PSB/logs/retri-ps4-configure.log" \
+EXTRA_CMAKE=()
+[ -n "${RETRI_GEN_DIR:-}" ] && EXTRA_CMAKE+=("-DGEN_DIR=$RETRI_GEN_DIR")
+ps4_cmake -S "$HERE" -B "$B" -G Ninja -DRETRI_PS4_VERSION="$VERSION" "${EXTRA_CMAKE[@]}" > "$PSB/logs/retri-ps4-configure.log" \
     || { tail -40 "$PSB/logs/retri-ps4-configure.log"; exit 1; }
 ninja -C "$B" -j"$JOBS" > "$PSB/logs/retri-ps4-build.log" 2>&1 \
     || { grep -E "error:|undefined symbol" "$PSB/logs/retri-ps4-build.log" | head -50; exit 1; }
