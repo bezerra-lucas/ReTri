@@ -10,6 +10,12 @@ if [[ "$VARIANT" == *[!a-z0-9-]* ]]; then
 fi
 B="$PSB/build/retri-ps4${VARIANT:+-$VARIANT}"
 [ "${1:-}" = clean ] && rm -rf "$B"
+# PGO of the renderer: off (shipping), generate (a training build) or use (the committed profile).
+PGO="${RETRI_PS4_PGO:-off}"
+case "$PGO" in off|generate|use) ;; *) echo "RETRI_PS4_PGO must be off, generate or use" >&2; exit 1 ;; esac
+PGO_ARGS=(-DPS4_PGO="$PGO")
+[ -n "${RETRI_PS4_PGO_PROFILE:-}" ] && PGO_ARGS+=(-DPS4_PGO_PROFILE="$RETRI_PS4_PGO_PROFILE")
+echo "PS4 PGO: $PGO${RETRI_PS4_PGO_PROFILE:+ ($RETRI_PS4_PGO_PROFILE)}"
 export PATH="$PSB/host-tools/bin:$PATH"
 need cmake ninja glslangValidator python3
 python3 -c 'import PIL' 2>/dev/null || { echo "Python Pillow is required to generate the PS4 splash" >&2; exit 1; }
@@ -25,7 +31,7 @@ done
 
 EXTRA_CMAKE=()
 [ -n "${RETRI_GEN_DIR:-}" ] && EXTRA_CMAKE+=("-DGEN_DIR=$RETRI_GEN_DIR")
-ps4_cmake -S "$HERE" -B "$B" -G Ninja -DRETRI_PS4_VERSION="$VERSION" "${EXTRA_CMAKE[@]}" > "$PSB/logs/retri-ps4-configure.log" \
+ps4_cmake -S "$HERE" -B "$B" -G Ninja -DRETRI_PS4_VERSION="$VERSION" "${PGO_ARGS[@]}" "${EXTRA_CMAKE[@]}" > "$PSB/logs/retri-ps4-configure.log" \
     || { tail -40 "$PSB/logs/retri-ps4-configure.log"; exit 1; }
 ninja -C "$B" -j"$JOBS" > "$PSB/logs/retri-ps4-build.log" 2>&1 \
     || { grep -E "error:|undefined symbol" "$PSB/logs/retri-ps4-build.log" | head -50; exit 1; }
