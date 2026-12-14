@@ -2159,13 +2159,22 @@ static _Noreturn void validation_exit(void) {
 }
 
 // LARECOMP_EXIT_AFTER_SHOT: the test run ends with its shot. As it always did (_exit: no cache save), except under
-// validation: backend_quit, then validation_exit.
+// validation: backend_quit, then validation_exit. A -fprofile-generate build (LARECOMP_PROFILE_EXIT) also writes the
+// LLVM profile first when LARECOMP_EXIT_PROFILE=1: the exit path ends in _exit(), so no atexit handler gets to do it.
+// The stub is weak and defined here so the build links with or without the profile runtime, which brings the strong
+// one; the whole block is out of shipping builds.
+#if defined(LARECOMP_PROFILE_EXIT) && (defined(__linux__) || defined(__ORBIS__))
+__attribute__((weak)) int __llvm_profile_write_file(void) { return -1; }
+#endif
 static void exit_after_shot(void) {
     fflush(stderr);
     if (validating) {
         backend_quit();
         validation_exit();
     }
+#if defined(LARECOMP_PROFILE_EXIT) && (defined(__linux__) || defined(__ORBIS__))
+    if (getenv("LARECOMP_EXIT_PROFILE")) __llvm_profile_write_file();
+#endif
     _exit(0);
 }
 

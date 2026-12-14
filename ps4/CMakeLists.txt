@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.20)
 project(retri_ps4 C CXX ASM)
 set(RETRI_PS4_VERSION "development" CACHE STRING "Version of the PS4 package")
 
+# Profile-guided optimization of the Vulkan renderer (runtime/nvn/vulkan/*.c, rqueue.c). The game's generated C is
+# never instrumented: it is the same for every build and the renderer is where a PS4 frame is spent.
+#   off      the shipping build (no profile flags)
+#   generate instrumented renderer for a training run (writes .profraw where LLVM_PROFILE_FILE says)
+#   use      the renderer built with the profile from ps4/pgo/README.md
+set(PS4_PGO "off" CACHE STRING "Profile-guided optimization of the Vulkan renderer: off, generate or use")
+set(PS4_PGO_PROFILE "${CMAKE_CURRENT_LIST_DIR}/pgo/render.profdata" CACHE FILEPATH
+    "Profile (.profdata) read by PS4_PGO=use")
+
 set(PS4_KIT_NETFS OFF CACHE BOOL "" FORCE)
 include($ENV{HOME}/ps4-kit/ps4-kit.cmake)
 
@@ -104,6 +113,45 @@ add_executable(retri_ps4
     "${PS4_SYSROOT}/include/volk.c")
 
 add_dependencies(retri_ps4 retri_ps4_includes)
+
+# ---- PGO of the renderer
+# The flags go on these translation units only. exec.c is already in RT_VK_C.
+set(PS4_PGO_SOURCES ${RT_VK_C} ${RT_VK_CPP} "${RETRI_ROOT}/runtime/nvn/rqueue.c")
+if (PS4_PGO STREQUAL "off")
+    message(STATUS "PS4 PGO: off (shipping renderer flags)")
+elseif (PS4_PGO STREQUAL "generate")
+    set_property(SOURCE ${PS4_PGO_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fprofile-generate)
+    # the exit hook that writes the profile before the test path's _exit (runtime/nvn/vulkan/device.c)
+    set_property(SOURCE ${PS4_PGO_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS LARECOMP_PROFILE_EXIT)
+    # The freebsd12-elf target has no libclang_rt.profile: the host clang's x86-64 one is plain C over
+    # open/write/getenv/atexit, which the kit's libc provides and wraps.
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" --print-resource-dir
+        OUTPUT_VARIABLE _retri_rt_dir OUTPUT_STRIP_TRAILING_WHITESPACE)
+    file(GLOB _retri_rt "${_retri_rt_dir}/lib/linux/libclang_rt.profile-x86_64.a")
+    if (NOT _retri_rt)
+        message(FATAL_ERROR "PS4_PGO=generate needs the host clang's ${_retri_rt_dir}/lib/linux/libclang_rt.profile-x86_64.a")
+    endif ()
+    list(GET _retri_rt 0 _retri_rt)
+    target_link_libraries(retri_ps4 PRIVATE "${_retri_rt}")
+    target_sources(retri_ps4 PRIVATE "${CMAKE_CURRENT_LIST_DIR}/profile_rt_shims.c")
+    # the counters' section alone references nothing: the runtime's constructor (which registers the atexit
+    # writer) is only pulled in by its dummy symbol, as clang's own driver does with -u__llvm_profile_runtime
+    target_link_options(retri_ps4 PRIVATE "-u__llvm_profile_runtime")
+    message(STATUS "PS4 PGO: generate (instrumented renderer; write LLVM_PROFILE_FILE, merge with llvm-profdata)")
+elseif (PS4_PGO STREQUAL "use")
+    if (NOT EXISTS "${PS4_PGO_PROFILE}")
+        message(FATAL_ERROR "PS4_PGO=use: no profile at ${PS4_PGO_PROFILE} (make one with ps4/pgo-train.sh)")
+    endif ()
+    file(SIZE "${PS4_PGO_PROFILE}" _retri_prof_size)
+    set_property(SOURCE ${PS4_PGO_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+        "-fprofile-use=${PS4_PGO_PROFILE}"
+        # functions whose control flow differs from the training build (the __ORBIS__ blocks the native twin
+        # doesn't compile, a changed source) are simply left without a profile
+        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled)
+    message(STATUS "PS4 PGO: use ${PS4_PGO_PROFILE} (${_retri_prof_size} bytes, renderer only)")
+else ()
+    message(FATAL_ERROR "PS4_PGO must be off, generate or use (got '${PS4_PGO}')")
+endif ()
 
 option(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP "Test in-place vertex and index bindings across heap chunks" OFF)
 if(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)

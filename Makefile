@@ -244,6 +244,32 @@ PATHMAP  := -ffile-prefix-map=$(CURDIR)=. $(if $(filter windows,$(PLATFORM)),-ff
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn $(EXPORTFLAG) $(DEPINC) $(OSFLAGS) $(PATHMAP)
 CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn $(EXPORTFLAG) $(DEPINC) $(PATHMAP) $(DYNFLAG)
 
+# PGO of the Vulkan renderer, for the native twin of the PS4 build (ps4/pgo-train.sh trains it, ps4/CMakeLists.txt
+# builds the console with the same profile). The flags reach runtime/nvn/vulkan/* and rqueue.c only: the game's
+# generated code and the rest of the runtime are the same in every build. B=build/pgo-train keeps its own objects.
+#   generate  instrumented renderer; the run writes .profraw files (LLVM_PROFILE_FILE)
+#   use       renderer built from $(PGO_PROFILE)
+# -march=btver2 in both: the PS4's CPU, so the counters come from the code the console compiles and an A/B measures
+# the console's renderer (PGO=off with PGO_MARCH=-march=btver2 is its baseline).
+PGO ?= off
+PGO_PROFILE ?= ps4/pgo/render.profdata
+PGO_MARCH ?= $(if $(filter linux-x86_64,$(PLATFORM)-$(ARCH)),$(if $(filter off,$(PGO)),,-march=btver2),)
+PGO_BACKEND_FLAGS := $(PGO_MARCH)
+ifeq ($(PGO),generate)
+PGO_BACKEND_FLAGS += -fprofile-generate -DLARECOMP_PROFILE_EXIT  # (the exit hook in device.c; see ps4/pgo-train.sh)
+PGO_LDFLAGS := -fprofile-generate
+else ifeq ($(PGO),use)
+PGO_BACKEND_FLAGS += -fprofile-use=$(PGO_PROFILE) -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled
+else ifeq ($(PGO),off)
+else
+$(error PGO must be off, generate or use (got '$(PGO)'))
+endif
+# (rqueue.c is in RT_SRC: it has no object rule of its own)
+PGO_BACKEND_OBJ := $(BACKEND_OBJ) $(B)/rt/nvn/rqueue.o
+$(PGO_BACKEND_OBJ): RTFLAGS += $(PGO_BACKEND_FLAGS)
+$(PGO_BACKEND_OBJ): CXXFLAGS += $(PGO_BACKEND_FLAGS)
+LDFLAGS += $(PGO_LDFLAGS)
+
 all: $(EXE) $(if $(GEN_SRC),$(GAMELIB))
 
 $(B)/obj/%.o: $(GEN)/%.c runtime/cpu.h runtime/simd.h runtime/simd_fp.h
