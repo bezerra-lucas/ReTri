@@ -37,7 +37,7 @@ add_custom_command(OUTPUT ${RETRI_INCLUDE_FILES}
 add_custom_target(retri_ps4_includes DEPENDS ${RETRI_INCLUDE_FILES})
 
 
-# ---- Recompiled game code (static library, -march=btver2 -O1)
+# ---- Recompiled game code (static library, -march=btver2)
 file(GLOB GEN_MAIN_SRC "${GEN_DIR}/main/*.c")
 file(GLOB GEN_SDK_SRC  "${GEN_DIR}/sdk/*.c")
 if (NOT GEN_MAIN_SRC OR NOT GEN_SDK_SRC)
@@ -47,8 +47,11 @@ add_library(eowgame_ps4 STATIC ${GEN_MAIN_SRC} ${GEN_SDK_SRC} "${RETRI_ROOT}/too
 target_include_directories(eowgame_ps4 PRIVATE "${RETRI_ROOT}/runtime")
 target_compile_definitions(eowgame_ps4 PRIVATE LARECOMP_DYN_BASE GAMELIB_ID="ps4-static"
     SHADER_TRANSLATOR_ID="ps4-v1")
+option(RETRI_PS4_GUEST_O2 "Compile the recompiled PS4 game code at -O2 for performance testing" OFF)
 target_compile_options(eowgame_ps4 PRIVATE
-    -O1 -g0 -fno-strict-aliasing -Wno-return-type -Wno-unused-label
+    "$<$<BOOL:${RETRI_PS4_GUEST_O2}>:-O2>"
+    "$<$<NOT:$<BOOL:${RETRI_PS4_GUEST_O2}>>:-O1>"
+    -g0 -fno-strict-aliasing -Wno-return-type -Wno-unused-label
     -fvisibility=hidden -mllvm -disable-licm-promotion -Wno-format)
 
 # Function-entry profiling adds a volatile load and a cold call site to every guest function.
