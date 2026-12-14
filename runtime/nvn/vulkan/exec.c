@@ -63,6 +63,9 @@ static uint64_t prof_win, prof_span, prof_wframes;  // (profiling) the window im
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 #ifdef __ORBIS__
 static uint64_t stat_list_cpu_ns;
+#ifdef RETRI_PS4_VERTEX_STAGING_REUSE
+static uint64_t stat_vertex_prefix_reuse_bytes;
+#endif
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
@@ -1033,10 +1036,13 @@ static void guest_copy_flush(void) { gcopy_gen++; }
 // heap grew since: pointers past its end were passed over).
 static bool gc_scan_needed(void);
 static uint64_t prof_scan_calls, prof_scan_bytes, prof_scan_skipped;  // (VK_PROF, lazy chunks) pointer scans
-static VkSpan guest_copy_ex(uint64_t addr, uint64_t size, bool scan) {
-    uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
-    bool hit = gcopy[slot].seq == seq && gcopy[slot].addr == addr && gcopy[slot].size == size;
+static VkSpan guest_copy_ex(uint64_t addr, uint64_t size, bool scan, bool prefix) {
+    uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
+    uint64_t hash = addr * 0x9E3779B97F4A7C15ull;
+    if (!prefix) hash ^= size * 0xC2B2AE3D27D4EB4Full;
+    uint32_t slot = (uint32_t)(hash ^ (hash >> 32)) & (GCOPY_TAB - 1);
+    bool hit = gcopy[slot].seq == seq && gcopy[slot].addr == addr &&
+               (prefix ? gcopy[slot].size >= size : gcopy[slot].size == size);
     uint64_t heap = 0;
     if (scan) {
         heap = gmem_heap_size();
@@ -1045,13 +1051,26 @@ static VkSpan guest_copy_ex(uint64_t addr, uint64_t size, bool scan) {
     }
     if (hit) {
         if (scan) gcopy[slot].scanned = heap;
+#if defined(__ORBIS__) && defined(RETRI_PS4_VERTEX_STAGING_REUSE)
+        if (prefix && gcopy[slot].size > size) stat_vertex_prefix_reuse_bytes += size;
+#endif
         return gcopy[slot].span;
     }
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s; gcopy[slot].scanned = heap;
     return s;
 }
-static VkSpan guest_copy(uint64_t addr, uint64_t size) { return guest_copy_ex(addr, size, false); }
+static VkSpan guest_copy(uint64_t addr, uint64_t size) { return guest_copy_ex(addr, size, false, false); }
+
+static VkSpan guest_vertex_copy(uint64_t addr, uint64_t size) {
+#if defined(__ORBIS__) && defined(RETRI_PS4_VERTEX_STAGING_REUSE)
+    // Draws can use shorter prefixes of the same stream. Reuse the larger copy only while the original
+    // submission holds it and no guest update has invalidated the shared copies.
+    return guest_copy_ex(addr, size, false, true);
+#else
+    return guest_copy(addr, size);
+#endif
+}
 
 // ================================================================== worker threads (shader / pipeline builds)
 // First-use compiles run off the render thread; draws needing them are skipped until ready (as on Metal).
@@ -1336,6 +1355,12 @@ const char *renderer_stats(void) {
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", compute uniforms: %llu GPU copies, %llu flush waits %.1fms",
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
+#ifdef RETRI_PS4_VERTEX_STAGING_REUSE
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", staged vertex prefix reuse %.2f MiB",
+             stat_vertex_prefix_reuse_bytes / 1048576.0);
+    stat_vertex_prefix_reuse_bytes = 0;
+#endif
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
     size_t group_len = strlen(stats_text);
     snprintf(stats_text + group_len, sizeof stats_text - group_len, ", grouped vertex heap %llu binds, %llu import attempts",
@@ -4420,7 +4445,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                              (unsigned long long)r.addr, (unsigned long long)size); }
         return gb;
     }
-    if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, size, true), size);
+    if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, size, true, false), size);
     if (gc_lazy && si->uses_gmem) gc_scan_pointers((const uint32_t *)(uintptr_t)r.addr, size);
     return ubo_span(guest_copy(r.addr, size), size);
 }
@@ -6409,7 +6434,7 @@ static VkSpan guest_vertex_span(Range v, uint64_t need) {
     VkSpan span = {0};
     // A binding can span two lazy heap chunks even if this draw reads only its first chunk.
     if (need && need < v.size && guest_direct(0, v.addr, need, &span.buf, &span.off)) return span;
-    return guest_copy(v.addr, need ? need : 16);
+    return guest_vertex_copy(v.addr, need ? need : 16);
 }
 #endif
 
@@ -8473,7 +8498,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #ifdef __ORBIS__
             else if (!indexed || vl.divisor[s]) sp = guest_vertex_span(v, need);
 #endif
-            else sp = guest_copy(v.addr, need ? need : 16);
+            else sp = guest_vertex_copy(v.addr, need ? need : 16);
         }
         VkDeviceSize off = sp.off;
         if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;

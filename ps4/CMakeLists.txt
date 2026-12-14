@@ -112,6 +112,12 @@ if(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
         APPEND PROPERTY COMPILE_DEFINITIONS RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
 endif()
 
+option(RETRI_PS4_VERTEX_STAGING_REUSE "Reuse staged PS4 vertex buffer prefixes within a submission" OFF)
+if(RETRI_PS4_VERTEX_STAGING_REUSE)
+    set_property(SOURCE "${RETRI_ROOT}/runtime/nvn/vulkan/exec.c" APPEND PROPERTY
+        COMPILE_DEFINITIONS RETRI_PS4_VERTEX_STAGING_REUSE)
+endif()
+
 option(RETRI_PS4_INDEXED_VERTEX_PREFIX "Test direct bindings for bounded indexed vertex streams" OFF)
 if(RETRI_PS4_INDEXED_VERTEX_PREFIX)
     set_property(SOURCE "${RETRI_ROOT}/runtime/nvn/vulkan/exec.c" APPEND PROPERTY
