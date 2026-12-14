@@ -2,6 +2,7 @@
 //
 // Usage: lasgen <name> <nso> <base> <outdir> [--hle hle_symbols.txt] [--game eow] [--simd asm|c] [--dyn-base]
 //               [--new-chunk-bounds [--bounds-file F]] [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]
+//               [--hot-regs FILE]
 // The arguments are those of tools/gen.py.
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,8 @@
 static int usage() {
     fprintf(stderr,
             "usage: lasgen <name> <nso> <base> <outdir> [--hle FILE] [--game KEY] [--simd asm|c] [--dyn-base]\n"
-            "              [--new-chunk-bounds [--bounds-file FILE]] [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]\n");
+            "              [--new-chunk-bounds [--bounds-file FILE]] [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]\n"
+            "              [--hot-regs FILE]\n");
     return 2;
 }
 
@@ -48,6 +50,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--chunk-bytes")) o.chunk_bytes = atoi(val());
         else if (!strcmp(a, "--big-fn")) o.big_fn = atoi(val());
         else if (!strcmp(a, "--limit")) o.limit = atoi(val());
+        else if (!strcmp(a, "--hot-regs")) o.hot_regs = val();
         else if (a[0] == '-' && a[1]) return usage();
         else if (npos < 4) pos[npos++] = a;
         else return usage();

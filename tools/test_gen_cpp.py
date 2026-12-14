@@ -2,7 +2,7 @@
 """Check the C++ game code generator (runtime/gen/, the lasgen tool) against tools/gen.py: the C must be byte-identical.
 
 Usage: test_gen_cpp.py <lasgen> <game folder> [<game folder> ...] [--game eow] [--modes asm,c,asm-dyn,c-dyn]
-                       [--modules main,sdk] [--ref-cache DIR] [--keep DIR]
+                       [--modules main,sdk] [--ref-cache DIR] [--keep DIR] [--hot-regs FILE]
 
 Each game folder is the player's own extracted game files (it has exefs/main and exefs/sdk). --game: another game
 on the engine (runtime/game_addresses/games.h; its sdk base comes from there), for every folder given. For every folder, module
@@ -40,7 +40,7 @@ def digest(paths):
     return h.hexdigest()[:16]
 
 
-def gen_args(module, nso, out, mode, game):
+def gen_args(module, nso, out, mode, game, hot_regs=None):
     base = BASES[module]
     if game != 'la' and module == 'sdk':
         sys.path.insert(0, TOOLS)
@@ -51,6 +51,8 @@ def gen_args(module, nso, out, mode, game):
         a += ['--hle', os.path.join(ROOT, 'runtime/hle/hle_symbols.txt')]
     if game != 'la':
         a += ['--game', game]
+    if hot_regs:
+        a += ['--hot-regs', hot_regs]
     return a
 
 
@@ -73,9 +75,9 @@ def compare(ref, got):
         out.append(f'  only from lasgen: {n}')
     for n in sorted(a & b):
         with open(os.path.join(ref, n), 'rb') as f:
-            x = f.read()
+            x = f.read().replace(b'\r\n', b'\n')  # (Python writes text mode: CRLF on Windows)
         with open(os.path.join(got, n), 'rb') as f:
-            y = f.read()
+            y = f.read().replace(b'\r\n', b'\n')
         if x == y:
             continue
         xl, yl = x.split(b'\n'), y.split(b'\n')
@@ -96,9 +98,13 @@ def main():
     ap.add_argument('--python', default=sys.executable, help='the Python gen.py runs with (needs unicorn)')
     ap.add_argument('--ref-cache')
     ap.add_argument('--keep', help='keep both outputs here instead of a temporary folder')
+    ap.add_argument('--hot-regs', metavar='FILE', help='also check the --hot-regs register cache (docs/hot-registers.md)')
     args = ap.parse_args()
     lasgen = os.path.abspath(args.lasgen)
+    hot_regs = os.path.abspath(args.hot_regs) if args.hot_regs else None
     src = digest([os.path.join(TOOLS, p) for p in PY_SOURCES])
+    if hot_regs:
+        src += '-' + digest([hot_regs])  # (the cache key must tell the two modes and lists apart)
     work = args.keep or tempfile.mkdtemp(prefix='gencmp-')
     failed = 0
     for game in args.games:
@@ -113,10 +119,10 @@ def main():
                 tp = 0.0
                 if not (args.ref_cache and os.path.exists(os.path.join(ref, '.done'))):
                     shutil.rmtree(ref, ignore_errors=True)
-                    tp = run([args.python, 'gen.py'] + gen_args(module, nso, ref, mode, args.game), TOOLS, ref + '.log')
+                    tp = run([args.python, 'gen.py'] + gen_args(module, nso, ref, mode, args.game, hot_regs), TOOLS, ref + '.log')
                     open(os.path.join(ref, '.done'), 'w').close()
                 shutil.rmtree(got, ignore_errors=True)
-                tc = run([lasgen] + gen_args(module, nso, got, mode, args.game), ROOT, got + '.log')
+                tc = run([lasgen] + gen_args(module, nso, got, mode, args.game, hot_regs), ROOT, got + '.log')
                 open(os.path.join(got, '.done'), 'w').close()
                 problems = compare(ref, got)
                 files = len(os.listdir(ref)) - 1

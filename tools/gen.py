@@ -4,9 +4,12 @@ The reference for the C++ generator the app runs (runtime/gen/): tools/test_gen_
 C. Not shipped; it stays until the C++ port has been released.
 
 Usage: gen.py <name> <nso> <base> <outdir> [--hle hle_symbols.txt] [--simd asm|c] [--dyn-base] [--new-chunk-bounds]
+              [--hot-regs FILE]
 
 --simd: FP/SIMD/CRC32 as AArch64 inline asm (default on arm64 hosts) or portable C (default elsewhere).
 --new-chunk-bounds: cut the files by size and save those cuts to tools/chunk_bounds.py (every file compiles once).
+--hot-regs: keep the registers a hot function uses in locals (docs/hot-registers.md; LARECOMP_HOT_REGS is the same
+switch for the generator the app runs).
 """
 import argparse
 import bisect
@@ -56,6 +59,7 @@ class Module:
         self.cache = {}
         self.stats = Counter()
         self.mu = None
+        self.hot = set()  # --hot-regs: guest addresses whose functions keep their registers in locals
 
     def in_text(self, a):
         return self.lo <= a < self.hi and a % 4 == 0
@@ -371,6 +375,12 @@ class Module:
         out.append(f'    FN_ENTER({gaddr(entry)});')
         batch = []
         refs = set()
+        # --hot-regs: the lines whose Cpu context must be current before it runs (and, for a call, reloaded after)
+        cache_ok = entry in self.hot and entry not in OPTNONE
+        sync = {}
+
+        def mark(role):
+            sync[len(out) - 1] = role
 
         def flush():
             if batch:
@@ -406,6 +416,7 @@ class Module:
                 out.append(f'L_{a:x}:;')
             if a in HOOKS:  # hook site (tools/patches.py HOOKS): the runtime decides, the instruction stays as it is
                 flush()
+                cache_ok = False
                 word, targets, _ = HOOKS[a]
                 w = struct.unpack_from('<I', self.nso.image, a - self.base)[0]
                 if w != word:
@@ -418,11 +429,13 @@ class Module:
                 continue
             if a in PATCHES:  # hand-written replacement for one instruction (tools/patches.py)
                 flush()
+                cache_ok = False
                 out.append('    ' + rebase_patch(PATCHES[a](self, a)))
                 last = 'op'
                 continue
             k = ins.kind
             if k == 'asm':
+                cache_ok = False
                 if len(batch) >= 24:
                     flush()
                 batch.append(ins.asm)
@@ -437,10 +450,18 @@ class Module:
             flush()
             if k == 'op' or k == 'trap':
                 out.append('    ' + ins.code)
+                if k == 'trap':
+                    cache_ok = False
+                elif ins.code.startswith('rt_svc('):
+                    mark('call')
             elif k == 'b':
                 out.append('    ' + jump(ins.target))
+                if not entry <= ins.target < end:
+                    mark('tail')
             elif k == 'bcond':
                 out.append(f'    if ({ins.cond}) {{ {jump(ins.target)} }}')
+                if not entry <= ins.target < end:
+                    mark('tail')
             elif k == 'bl':
                 t = ins.target
                 if self.in_text(t):
@@ -448,9 +469,12 @@ class Module:
                     out.append(f'    c->x[30] = {gaddr(a + 4)}; {fname(t)}(c);')
                 else:
                     out.append(f'    c->x[30] = {gaddr(a + 4)}; c->pc = {gaddr(t)}; rt_dispatch(c);')
+                mark('call')
             elif k == 'blr':
                 out.append(f'    c->pc = {ins.target}; c->x[30] = {gaddr(a + 4)}; rt_dispatch(c);')
+                mark('call')
             elif k == 'br':
+                cache_ok = False  # (a table's labels are reached from the dispatcher at the end of the function)
                 jt = tables.get(a)
                 if jt == 'all':
                     out.append(f'    c->pc = {ins.target}; goto L_dispatch;')
@@ -463,16 +487,25 @@ class Module:
                 out.append(f'    c->pc = {ins.target}; __attribute__((musttail)) return rt_dispatch(c);')
             elif k == 'ret':
                 out.append('    return;')
+                mark('ret')
             last = k
         flush()
         if last not in ('b', 'br', 'ret', 'trap'):
-            out.append('    ' + jump(end) if end < self.hi else f'    rt_udf(c, {gaddr(end)});')
+            if end < self.hi:
+                out.append('    ' + jump(end))
+                mark('tail')
+            else:
+                out.append(f'    rt_udf(c, {gaddr(end)});')
+                cache_ok = False
         if all_labels:
+            cache_ok = False
             out.append('L_dispatch:')
             cases = ' '.join(f'case {case_key(t)}: goto L_{t:x};' for t in range(entry, end, 4))
             out.append(f'    switch ({switch_on("c->pc")}) {{ {cases} default: break; }}')
             out.append('    __attribute__((musttail)) return rt_dispatch(c);')
         out.append('}')
+        if cache_ok:
+            out = hot_registers(out, sync)
         if lifter.DYN_BASE and any(GB_USE.search(l) for l in out):
             out.insert(1, '    const uint64_t GB = lasgame_gb;')
         self._refs = refs
@@ -504,6 +537,74 @@ def rebase_patch(code):
 # Workaround: LLVM's loop passes (LICM, then loop-load elimination) run for over half an hour and 7 GB on these at
 # -O1, a cost no flag of theirs caps (-disable-licm-promotion below doesn't), and they don't run in normal play.
 OPTNONE = {}
+
+
+# --hot-regs (docs/hot-registers.md): the register cache the hot function pass keeps.
+HOT_MIN_REFS = 2   # a register touched once does not pay for its load and store
+HOT_MAX_REGS = 8   # bounds the locals a function keeps live (x86-64 has 14 general registers)
+HOT_X = re.compile(r'c->x\[(\d+)\]')
+
+
+def parse_hot_regs(text, module, base):
+    """The guest addresses of a hot_functions_*.txt list that belong to this module ("<module> <hex offset>", the
+    offset from the module's base; a bare hex address is absolute)."""
+    hot = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split()
+        try:
+            if len(parts) == 2 and parts[0] in ('main', 'sdk'):
+                if parts[0] == module:
+                    hot.add(base + int(parts[1], 16))
+            elif len(parts) == 1:
+                hot.add(int(parts[0], 16))
+        except ValueError:
+            continue  # (not an address: a note in the list)
+    return hot
+
+
+def hot_registers(lines, sync):
+    """Keep the x registers a hot function uses in locals: loaded at the function's entry, written back before a
+    call, a return or a tail branch (sync: line index -> 'call' / 'ret' / 'tail'), and reloaded after a call.
+
+    Safe only where the function's lines are the only writer of c->x: the caller excludes inline asm, hooks,
+    patches, traps and br (which drops into the label dispatcher). x29 (the frame pointer a backtrace walks) and x30
+    (the link register every call writes) stay in the context.
+    Returns `lines` unchanged when no register is used often enough to pay for the sync."""
+    count = {}
+    for i in range(2, len(lines) - 1):
+        if i in sync:
+            continue
+        for m in HOT_X.finditer(lines[i]):
+            r = int(m.group(1))
+            if r < 29:
+                count[r] = count.get(r, 0) + 1
+    calls = sum(1 for k in sync.values() if k == 'call')
+    cost = 1 + len(sync) + calls  # per cached register: its load, a store at each sync, a reload after each call
+    keep = [r for r, n in count.items() if n >= HOT_MIN_REFS and n > 2 * cost]
+    if not keep:
+        return lines
+    keep.sort(key=lambda r: (-count[r], r))
+    keep = sorted(keep[:HOT_MAX_REGS])
+    name = {r: f'c_x{r}' for r in keep}
+    load = [f'    c_x{r} = c->x[{r}];' for r in keep]
+    store = [f'    c->x[{r}] = c_x{r};' for r in keep]
+
+    def rewrite(s):
+        return HOT_X.sub(lambda m: name.get(int(m.group(1)), m.group(0)), s)
+
+    out = lines[:2] + [f'    uint64_t c_x{r} = c->x[{r}];' for r in keep]
+    for i in range(2, len(lines) - 1):
+        role = sync.get(i)
+        if role:
+            out += store
+        out.append(rewrite(lines[i]))
+        if role == 'call':
+            out += load
+    out.append(lines[-1])
+    return out
 
 
 def write_if_changed(path, text):
@@ -552,6 +653,8 @@ def main():
     # LA patches or hooks (all of them are LA addresses)
     ap.add_argument('--dyn-base', action='store_true',
                     help='Android: guest addresses relative to the window the runtime picks (lifter.gaddr)')
+    ap.add_argument('--hot-regs', metavar='FILE',
+                    help='hot_functions_*.txt: keep the registers hot functions use in locals (LARECOMP_HOT_REGS)')
     args = ap.parse_args()
     lifter.DYN_BASE = args.dyn_base
     # (first: a generator that ends early still shows it started)
@@ -560,6 +663,12 @@ def main():
     global HOOKS, PATCHES
     t0 = time.time()
     m = Module(args.name, args.nso, args.base, args.simd)
+    hot_regs = args.hot_regs or os.environ.get('LARECOMP_HOT_REGS')
+    if hot_regs:
+        with open(hot_regs) as f:
+            m.hot = parse_hot_regs(f.read(), args.name, args.base)
+        print(f'{args.name}: {len(m.hot)} hot functions for the register cache ({hot_regs})', file=sys.stderr,
+              flush=True)
     import game_addresses
     if args.game != 'la':
         if args.game not in game_addresses.GAMES:

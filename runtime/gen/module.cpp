@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -482,6 +483,124 @@ std::vector<std::string> Gen::render_single(const Insn &ins, uint64_t a,
     throw Unsupported("kind");
 }
 
+// ---------------------------------------------------------------- hot registers (--hot-regs)
+
+// gen.parse_hot_regs: the guest addresses of a hot_functions_*.txt list that belong to this module ("<module> <hex
+// offset>", the offset from the module's base; a bare hex address is absolute).
+static std::set<uint64_t> parse_hot_regs(const std::string &text, const std::string &module, uint64_t base) {
+    std::set<uint64_t> hot;
+    std::istringstream f(text);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos || line[a] == '#') continue;
+        size_t b = line.find_last_not_of(" \t");
+        line = line.substr(a, b - a + 1);
+        size_t sp = line.find(' ');
+        uint64_t off = 0;
+        if (sp != std::string::npos) {  // "<module> <offset>"
+            std::string mod = line.substr(0, sp);
+            if (mod != "main" && mod != "sdk") continue;
+            const char *p = line.c_str() + sp + 1;
+            char *end = nullptr;
+            off = strtoull(p, &end, 16);
+            if (end == p || *end) continue;
+            if (mod == module) hot.insert(base + off);
+        } else {  // a bare address
+            char *end = nullptr;
+            off = strtoull(line.c_str(), &end, 16);
+            if (end == line.c_str() || *end) continue;
+            hot.insert(off);
+        }
+    }
+    return hot;
+}
+
+// gen.hot_registers: keep the x registers a hot function uses in locals: loaded at the function's entry, written back
+// before a call, a return or a tail branch (sync: line -> 'call' / 'ret' / 'tail'), and reloaded after a call. Safe
+// only where the function's lines are the only writer of c->x: the caller excludes inline asm, hooks, patches, traps
+// and br (which drops into the label dispatcher). x29 (the frame pointer a backtrace walks) and x30 (the link register
+// every call writes) stay in the context. Leaves `lines` as they are when no register is used often enough to pay for
+// the sync.
+enum SyncRole { SYNC_CALL, SYNC_RET, SYNC_TAIL };
+constexpr int HOT_MIN_REFS = 2;  // a register touched once does not pay for its load and store
+constexpr int HOT_MAX_REGS = 8;  // bounds the locals a function keeps live (x86-64 has 14 general registers)
+
+// The x register a "c->x[<n>]" at `at` names, or -1 (and how many bytes the text takes).
+static int x_at(const std::string &s, size_t at, size_t &len) {
+    len = 0;
+    if (s.compare(at, 5, "c->x[") != 0) return -1;
+    size_t i = at + 5;
+    int r = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9' && r < 10000) r = r * 10 + (s[i++] - '0');
+    if (i == at + 5 || i >= s.size() || s[i] != ']') return -1;
+    len = i + 1 - at;
+    return r;
+}
+
+static bool hot_registers(std::vector<std::string> &lines, const std::map<size_t, SyncRole> &sync) {
+    std::map<int, int> count;
+    for (size_t i = 2; i + 1 < lines.size(); i++) {
+        if (sync.count(i)) continue;
+        for (size_t p = lines[i].find("c->x["); p != std::string::npos; p = lines[i].find("c->x[", p + 1)) {
+            size_t n;
+            int r = x_at(lines[i], p, n);
+            if (r >= 0 && r < 29) count[r]++;
+        }
+    }
+    int calls = 0;
+    for (auto &s : sync)
+        if (s.second == SYNC_CALL) calls++;
+    int cost = 1 + (int)sync.size() + calls;  // per cached register: its load, a store at each sync, a reload after a call
+    std::vector<std::pair<int, int>> keep;    // (count, register)
+    for (auto &c : count)
+        if (c.second >= HOT_MIN_REFS && c.second > 2 * cost) keep.push_back({c.second, c.first});
+    if (keep.empty()) return false;
+    std::sort(keep.begin(), keep.end(), [](const std::pair<int, int> &a, const std::pair<int, int> &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    if (keep.size() > (size_t)HOT_MAX_REGS) keep.resize((size_t)HOT_MAX_REGS);
+    std::sort(keep.begin(), keep.end(), [](const std::pair<int, int> &a, const std::pair<int, int> &b) {
+        return a.second < b.second;
+    });
+    std::map<int, std::string> name;
+    for (auto &k : keep) name[k.second] = cat("c_x", k.second);
+    std::vector<std::string> store, reload;
+    for (auto &k : keep) store.push_back(cat("    c->x[", k.second, "] = c_x", k.second, ";"));
+    for (auto &k : keep) reload.push_back(cat("    c_x", k.second, " = c->x[", k.second, "];"));
+    auto rewrite = [&](const std::string &s) {
+        std::string o;
+        size_t i = 0;
+        for (;;) {
+            size_t p = s.find("c->x[", i);
+            if (p == std::string::npos) {
+                o.append(s, i, std::string::npos);
+                break;
+            }
+            o.append(s, i, p - i);
+            size_t n;
+            int r = x_at(s, p, n);
+            auto it = r >= 0 ? name.find(r) : name.end();
+            if (it != name.end()) o += it->second;
+            else o.append(s, p, r >= 0 ? n : 5);
+            i = p + (r >= 0 ? n : 5);
+        }
+        return o;
+    };
+    std::vector<std::string> out(lines.begin(), lines.begin() + 2);
+    for (auto &k : keep) out.push_back(cat("    uint64_t c_x", k.second, " = c->x[", k.second, "];"));
+    for (size_t i = 2; i + 1 < lines.size(); i++) {
+        auto s = sync.find(i);
+        if (s != sync.end()) out.insert(out.end(), store.begin(), store.end());
+        out.push_back(rewrite(lines[i]));
+        if (s != sync.end() && s->second == SYNC_CALL) out.insert(out.end(), reload.begin(), reload.end());
+    }
+    out.push_back(lines.back());
+    lines.swap(out);
+    return true;
+}
+
 std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const std::set<uint64_t> &labels_in,
                                             const std::map<uint64_t, Table> &tables,
                                             const std::map<uint64_t, std::string> &hle) {
@@ -496,6 +615,10 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
     out.push_back("    FN_ENTER(" + gaddr(entry) + ");");
     std::vector<std::shared_ptr<AsmInsn>> batch;  // (kept alive here: each lifted Insn is a temporary)
     auto &refs = m.impl->refs;
+    // --hot-regs: the lines whose Cpu context must be current before it runs (and, for a call, reloaded after)
+    bool cache_ok = !m.hot.empty() && m.hot.count(entry) && !optnone.count(entry);
+    std::map<size_t, SyncRole> sync;
+    auto mark = [&](SyncRole role) { sync[out.size() - 1] = role; };
     auto emit_batch = [&] {
         std::vector<const AsmInsn *> b;
         for (auto &x : batch) b.push_back(x.get());
@@ -561,6 +684,7 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
         auto hk = ps.hooks.find(a);
         if (hk != ps.hooks.end()) {  // hook site (patches HOOKS): the runtime decides, the instruction stays as it is
             flush();
+            cache_ok = false;
             uint32_t w = m.image_word(a);
             if (w != hk->second.word) {
                 char b[160];
@@ -582,12 +706,14 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
         auto pt = ps.patches.find(a);
         if (pt != ps.patches.end()) {  // hand-written replacement for one instruction (patches.cpp)
             flush();
+            cache_ok = false;
             out.push_back("    " + rebase_patch(pt->second(m, a)));
             last = Kind::op, have_last = true;
             continue;
         }
         Kind k = ins.kind;
         if (k == Kind::asm_) {
+            cache_ok = false;
             if (batch.size() >= 24) flush();
             batch.push_back(ins.asm_);
             try {
@@ -603,10 +729,14 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
         flush();
         if (k == Kind::op || k == Kind::trap) {
             out.push_back("    " + ins.code);
+            if (k == Kind::trap) cache_ok = false;
+            else if (ins.code.compare(0, 7, "rt_svc(") == 0) mark(SYNC_CALL);
         } else if (k == Kind::b) {
             out.push_back("    " + jump(ins.target));
+            if (!(entry <= ins.target && ins.target < end)) mark(SYNC_TAIL);
         } else if (k == Kind::bcond) {
             out.push_back("    if (" + ins.cond + ") { " + jump(ins.target) + " }");
+            if (!(entry <= ins.target && ins.target < end)) mark(SYNC_TAIL);
         } else if (k == Kind::bl) {
             uint64_t t = ins.target;
             if (m.in_text(t)) {
@@ -615,9 +745,12 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
             } else {
                 out.push_back("    c->x[30] = " + gaddr(a + 4) + "; c->pc = " + gaddr(t) + "; rt_dispatch(c);");
             }
+            mark(SYNC_CALL);
         } else if (k == Kind::blr) {
             out.push_back("    c->pc = " + ins.target_text() + "; c->x[30] = " + gaddr(a + 4) + "; rt_dispatch(c);");
+            mark(SYNC_CALL);
         } else if (k == Kind::br) {
+            cache_ok = false;  // (a table's labels are reached from the dispatcher at the end of the function)
             auto jt = tables.find(a);
             if (jt != tables.end() && jt->second.all) {
                 out.push_back("    c->pc = " + ins.target_text() + "; goto L_dispatch;");
@@ -633,13 +766,23 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
             out.push_back("    c->pc = " + ins.target_text() + "; __attribute__((musttail)) return rt_dispatch(c);");
         } else if (k == Kind::ret) {
             out.push_back("    return;");
+            mark(SYNC_RET);
         }
         last = k, have_last = true;
     }
     flush();
     bool terminal = have_last && (last == Kind::b || last == Kind::br || last == Kind::ret || last == Kind::trap);
-    if (!terminal) out.push_back(end < m.hi ? "    " + jump(end) : "    rt_udf(c, " + gaddr(end) + ");");
+    if (!terminal) {
+        if (end < m.hi) {
+            out.push_back("    " + jump(end));
+            mark(SYNC_TAIL);
+        } else {
+            out.push_back("    rt_udf(c, " + gaddr(end) + ");");
+            cache_ok = false;
+        }
+    }
     if (all_labels) {
+        cache_ok = false;
         out.push_back("L_dispatch:");
         std::string cases;
         for (uint64_t t = entry; t < end; t += 4) {
@@ -650,6 +793,7 @@ std::vector<std::string> Gen::emit_function(uint64_t entry, uint64_t end, const 
         out.push_back("    __attribute__((musttail)) return rt_dispatch(c);");
     }
     out.push_back("}");
+    if (cache_ok) hot_registers(out, sync);
     if (DYN_BASE)
         for (auto &l : out)
             if (uses_gb(l)) {
@@ -746,6 +890,13 @@ static void run(const LasgenOptions &o) {
         return (long)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
     };
     Module m(name, o.nso, o.base, o.simd ? o.simd : "asm");
+    const char *hot_regs = o.hot_regs && *o.hot_regs ? o.hot_regs : getenv("LARECOMP_HOT_REGS");
+    if (hot_regs && *hot_regs) {
+        std::string text;
+        if (!read_file(hot_regs, text)) throw GenError(cat("cannot read ", hot_regs));
+        m.hot = parse_hot_regs(text, name, o.base);
+        r.log("%s: %zu hot functions for the register cache (%s)", name.c_str(), m.hot.size(), hot_regs);
+    }
     PatchSet ps;
     std::string version;
     const std::string game = o.game && *o.game ? o.game : "la";
