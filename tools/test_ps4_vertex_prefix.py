@@ -33,7 +33,6 @@ static bool gc_lazy = true, mirror, copy;
 static int heap_cc;
 static const uint64_t chunk = 1ull << 24;
 static uint64_t seen;
-static struct { struct { struct { uint32_t maxVertexInputAttributeOffset; } limits; } props; } g_vk;
 static bool gmir_on(void) { return mirror; }
 
 static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
@@ -48,44 +47,45 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
 int main(void) {
     const uint32_t stride = 32;
     const int32_t base = 250;
-    g_vk.props.limits.maxVertexInputAttributeOffset = 2047;
-    const uint64_t bound = (UINT16_MAX + (uint64_t)base) * stride + 2047 + 32;
+    // RADV's UINT32_MAX device limit would reject this binding before consulting the actual layout.
+    const uint32_t attr_end = 2047 + 32;
+    const uint64_t bound = (UINT16_MAX + (uint64_t)base) * stride + attr_end;
     VkBuffer buf = 0;
     VkDeviceSize off = 0;
     Range v = {chunk - bound + 1, 2 * bound};   // starts in one chunk, all possible fetches fit
-    assert(ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     assert(seen == bound && buf == 1 && off == chunk - bound);
     assert(stat_vertex_prefix_tries == 1 && stat_vertex_prefix_hits == 1);
 
     v.addr++;   // the last byte of the conservative prefix would cross the chunk
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     copy = true;
     v.addr--;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     copy = false;
     assert(stat_vertex_prefix_tries == 3 && stat_vertex_prefix_hits == 1);
 
     v.size = bound;  // the existing full-range bind already handles this case
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     v.size = 2 * bound;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, -1, &buf, &off));
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, INT32_MAX, &buf, &off));
-    assert(!ps4_bind_indexed_vertex_prefix((Range){0, v.size}, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, -1, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, INT32_MAX, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix((Range){0, v.size}, stride, attr_end, UINT16_MAX, base, &buf, &off));
     gc_lazy = false;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     gc_lazy = true; mirror = true;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     mirror = false; heap_cc = 1;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     heap_cc = -1;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, UINT16_MAX, base, &buf, &off));
     assert(stat_vertex_prefix_tries == 3 && stat_vertex_prefix_hits == 1);
     heap_cc = 0;
     // A zero stride keeps the range small even at the largest signed base vertex.
     const int32_t last_base = INT32_MAX - UINT16_MAX;
-    assert(ps4_bind_indexed_vertex_prefix(v, 0, UINT16_MAX, last_base, &buf, &off));
-    assert(seen == 2047 + 32);
-    assert(!ps4_bind_indexed_vertex_prefix(v, 0, UINT16_MAX, last_base + 1, &buf, &off));
+    assert(ps4_bind_indexed_vertex_prefix(v, 0, attr_end, UINT16_MAX, last_base, &buf, &off));
+    assert(seen == attr_end);
+    assert(!ps4_bind_indexed_vertex_prefix(v, 0, attr_end, UINT16_MAX, last_base + 1, &buf, &off));
     assert(stat_vertex_prefix_tries == 4 && stat_vertex_prefix_hits == 2);
     const uint16_t src16[] = {4, UINT16_MAX, 912, 0x1122, 0x3344};
     const uint32_t src32[] = {47, UINT32_MAX, 94000, 0x99887766};
@@ -99,10 +99,14 @@ int main(void) {
     span = ps4_snapshot_indices(unaligned + 1, 3, 4, UINT32_MAX, &legacy, &exact);
     assert(span.ptr == snapshot && legacy == 94000 && exact == UINT32_MAX);
     assert(memcmp(snapshot, src32, sizeof src32) == 0 && snapshot[sizeof src32] == 0xcc);
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, exact, 0, &buf, &off));
-    const uint64_t wide_bound = 94000ull * stride + 2047 + 32;
-    assert(ps4_bind_indexed_vertex_prefix((Range){chunk - wide_bound + 1, chunk}, stride, 94000, 0, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, attr_end, exact, 0, &buf, &off));
+    const uint64_t wide_bound = 94000ull * stride + attr_end;
+    assert(ps4_bind_indexed_vertex_prefix((Range){chunk - wide_bound + 1, chunk}, stride, attr_end, 94000, 0, &buf, &off));
     assert(seen == wide_bound);
+    const uint32_t small_end = 48;
+    assert(ps4_bind_indexed_vertex_prefix((Range){chunk - 300, 2048}, 16, small_end, 12, 0, &buf, &off));
+    assert(seen == 240);
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, 0, 12, 0, &buf, &off));
     puts("PASS: indexed vertex bounds, index snapshots with restart markers, chunk boundaries and fallback");
 }
 '''

@@ -1652,6 +1652,9 @@ typedef struct {
     uint32_t attr_mask, used_streams;
     uint32_t attr_fmt[32], attr_off[32], attr_bind[32];
     uint32_t stride[17], divisor[17];  // divisor 0: per vertex; else per instance
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+    uint32_t attr_end[16];  // range covering the attributes fetched from each guest stream
+#endif
 } VtxLayout;
 
 // Redundant-state filter: what draw() last set in the current command buffer, so unchanged pipeline binds, dynamic
@@ -2766,6 +2769,12 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
         l->attr_fmt[i] = vertex_format_supported(vertex_format(fmt));
         l->attr_off[i] = off;
         l->attr_bind[i] = stream;
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+        // Allow a full fetch for the selected format, including the driver format fallback.
+        // RADV advertises UINT32_MAX as the maximum possible offset, unrelated to this draw's layout.
+        const uint32_t end = off + 32;
+        if (l->attr_end[stream] < end) l->attr_end[stream] = end;
+#endif
         l->used_streams |= 1u << stream;
     }
     for (int s = 0; s < 16; s++) {
@@ -6381,14 +6390,12 @@ static VkSpan ps4_snapshot_indices(const void *src, uint32_t count, uint32_t isz
     return span;
 }
 
-static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, uint32_t max_index, int32_t base_vertex,
-                                           VkBuffer *buf, VkDeviceSize *off) {
-    if (!v.addr || !gc_lazy || heap_cc != 0 || gmir_on() || base_vertex < 0 ||
+static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, uint32_t attr_end, uint32_t max_index,
+                                           int32_t base_vertex, VkBuffer *buf, VkDeviceSize *off) {
+    if (!v.addr || !attr_end || !gc_lazy || heap_cc != 0 || gmir_on() || base_vertex < 0 ||
         max_index > (uint32_t)(INT32_MAX - base_vertex)) return false;
-    // Allow every legal attribute offset and a whole attribute of up to 32 bytes.
-    // guest_direct checks that one imported chunk covers the entire prefix.
     uint64_t last = max_index + (uint64_t)base_vertex;
-    uint64_t size = last * stride + g_vk.props.limits.maxVertexInputAttributeOffset + 32;
+    uint64_t size = last * stride + attr_end;
     if (size >= v.size) return false;
     stat_vertex_prefix_tries++;
     bool bound = guest_direct(0, v.addr, size, buf, off);
@@ -8440,8 +8447,8 @@ static void draw_(CmdRec *r, bool indexed) {
             if (!direct && indexed && icount && !vl.divisor[s]) {
                 // Without a snapshot, only the full 16-bit range proves the bound without reading live indices.
                 if (index_snapshot || itype_vk == VK_INDEX_TYPE_UINT16)
-                    direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], index_snapshot ? snapshot_max : UINT16_MAX,
-                                                           base_vertex, &dbuf, &doff);
+                    direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], vl.attr_end[s],
+                                                           index_snapshot ? snapshot_max : UINT16_MAX, base_vertex, &dbuf, &doff);
             }
 #endif
             if (direct) {
