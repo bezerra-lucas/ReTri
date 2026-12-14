@@ -163,7 +163,12 @@ static bool overlap_on(void) {
         }
         bool tracked = (!w || atoi(w) != 0) && pages_cpu_written(TRACK_PROBE_PAGE, 4096, 0, &g) >= 0;
         if (e) on = atoi(e) != 0;
-#if defined(__linux__) || defined(__ORBIS__)
+#if defined(__ORBIS__)
+        // The overlap makes the game run one frame ahead; its correctness rests on the write watch alone. The PS4 has
+        // just gained that watch (ps4.c): keep the timing as before until it is measured on the console.
+        else { on = 0; LOG("[vk] GPU overlap off on PS4 (LARECOMP_GPU_OVERLAP=1 forces it on)\n"); return on; }
+#else
+#if defined(__linux__)
         else if (VK_OVERLAP_DEFAULT && !tracked && gmem_mprotect_broken) on = 1;  // (driver memory without page
                                                                                   //  protection: the hash probe)
 #endif
@@ -173,6 +178,7 @@ static bool overlap_on(void) {
                 w && atoi(w) == 0 ? "LARECOMP_OVERLAP_WATCH=0" : heap_tracking_reason());
             return on;
         } else on = VK_OVERLAP_DEFAULT;
+#endif
         LOG("[vk] GPU overlap %s (the game's frame fence waited one frame late; LARECOMP_GPU_OVERLAP=%d: %s%s)\n", on ? "on" : "off",
             !on, on ? "off" : "on", on && !tracked ? "; forced without page write tracking: the hash probe instead of the write watch" : "");
     }
@@ -1522,6 +1528,12 @@ void vk_exec_init(void) {
     // The heap's chunk / lazy decision now, on this thread, before the render thread and the build workers exist:
     // they read gc_shift / gc_lazy directly (a buffer copy can come before any shader was translated)
     gmem_chunk_shift();
+#ifdef __ORBIS__
+    // The heap is imported in 16 MiB chunks on PS4 (host_import); its page write tracking (platform/ps4.c) is what lets
+    // the vertex cache keep a range across two imports in one buffer instead of copying it every frame, and the texture
+    // upload checks reuse what the game didn't write. Started before the render thread, so a look never races it.
+    plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);
+#endif
     // The branch stacks' form (shader.h maxwell_glsl_stack_vars): variables on Intel, arrays elsewhere (Mali's
     // build of the variables form never finished, #526). LARECOMP_VK_STACK_ARRAYS=1 / =0 overrides. The caches key on
     // the GLSL text (SPIR-V) and the driver's hash of the SPIR-V (pipelines), so the other form's binaries aren't reused.
@@ -4786,7 +4798,9 @@ static bool gmem_userptr;  // the heap is imported by host pointer: userptr (ver
 static bool heap_is_userptr(void) { return gmem_userptr; }  // (the storage write watch: off over a userptr import)
 static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no page write tracking here)
     if (gmem_userptr) return "the guest heap is a userptr import, which the OS can't track";
-#if defined(__linux__) || defined(__ORBIS__)
+#if defined(__ORBIS__)
+    return "the PS4's page tracking is off (LARECOMP_PS4_WT / LARECOMP_SOFT_WRITE_TRACKING)";
+#elif defined(__linux__)
     if (gmem_dmabuf) return "the guest heap is driver memory (dma-buf), which the OS can't track";
     return "no userfaultfd write tracking or PAGEMAP_SCAN (Linux 6.7+)";
 #else
@@ -4856,6 +4870,16 @@ void backend_guest_heap_prepare(void) {
         return;
     }
     if (!g_vk.host_import || getenv("LARECOMP_VK_NO_GMEM") || g_vk.props.vendorID == 0x10DE) return;
+#ifdef __ORBIS__
+    // PS4: the host-pointer import is the kit's driver over the guest's own pages (RADV uses the guest addresses as the
+    // GPU's), not amdgpu's userptr object: no MMU notifier re-checks pages at a submission, and the CPU's protection of
+    // a heap page is the CPU's alone. So the heap keeps the soft page tracking (mprotect + SIGSEGV, ps4.c): with it the
+    // vertex cache serves the ranges across imported chunks (the copies), and the texture upload checks reuse what the
+    // game didn't write.
+    gmem_userptr = false;
+    plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);
+    return;
+#else
     gmem_userptr = true;
     plat_write_tracking_off(gc_lazy ? "the guest heap is imported in userptr chunks" : "the guest heap is a userptr import");
     // ARM's Mali driver (kbase) pins an imported host allocation's pages and maps them in the GPU's own MMU: no MMU
@@ -4867,6 +4891,7 @@ void backend_guest_heap_prepare(void) {
     // what the CPU wrote. LARECOMP_SOFT_WRITE_TRACKING=1: the same over any userptr import (tests), =0: off.
     const char *st = getenv("LARECOMP_SOFT_WRITE_TRACKING");
     if (st ? atoi(st) != 0 : g_vk.props.vendorID == 0x13B5) plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);
+#endif
 #endif
 }
 
@@ -6106,8 +6131,11 @@ static void vc_mark_sbufs(int stage) {
 
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
-        const char *e = getenv("LARECOMP_VK_VCACHE");
-        vc_on = !e || atoi(e) != 0;
+        const char *e = getenv("LARECOMP_VK_VCACHE"), *r = getenv("LARECOMP_VTX_REUSE");
+        // LARECOMP_VTX_REUSE=0: off. Default: on where the OS gives page write tracking (that is what makes a cached
+        // range safe to reuse: only the pages the CPU wrote are refreshed). LARECOMP_VK_VCACHE=0: off too.
+        vc_on = (!r || atoi(r) != 0) && (!e || atoi(e) != 0);
+        if (!vc_on) LOG("[vk] vertex cache off (LARECOMP_%s=0)\n", r ? "VTX_REUSE" : "VK_VCACHE");
         // integrated GPU with a userptr heap (only with LARECOMP_WRITE_TRACKING=1: tracking is off there otherwise): the
         // heap already is the GPU's memory, no bus to save - the copies would only cost. LARECOMP_VK_VCACHE=1: on.
         if (vc_on && !e && gmem_userptr && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
@@ -6119,7 +6147,13 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             vc_on = 0;
         }
     }
-    if (!vc_on || (!gmem_buf && !gc_lazy) || size > VC_MAX_RANGE) return false;
+    if (!vc_on) return false;
+    if (!plat_write_tracking_live()) {  // (the PS4 tracker turned itself off: back to in-place / copies)
+        LOG("[vk] vertex cache off: page write tracking stopped\n");
+        vc_on = 0;
+        return false;
+    }
+    if ((!gmem_buf && !gc_lazy) || size > VC_MAX_RANGE) return false;
     uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     if (!gmem_covers(lo, hi - lo)) return false;
     uint64_t pend = vk_pending_seq();
@@ -6335,6 +6369,11 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
         if (!size || o >= HEAP_MAX || size > HEAP_MAX - o) return false;
         int k = (int)(o >> gc_shift);
         if ((int)((o + size - 1) >> gc_shift) != k) {
+            // A range across two imports | one VkBuffer can't span them, so it is copied every time it is bound | the
+            // vertex cache keeps one buffer for it instead and refreshes only the pages the CPU wrote since the last
+            // frame (PS4: 12 MiB of vertices and 1.7 MiB of indices copied a frame in Hyrule Field). Not cached: the
+            // range has no tracking, or the cache is full.
+            if (vcache_lookup(addr, size, buf, off)) return true;
 #if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
             return ps4_vertex_heap_direct(o, size, buf, off);
 #else
@@ -6342,7 +6381,11 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
 #endif
         }
         if (!gmem_covers(o, size)) return false;
+#ifndef __ORBIS__
+        // PS4: the chunk is the GPU's own memory (RADV imports the guest addresses): binding it in place is free, a
+        // cached copy only costs. The cache there serves the ranges that would otherwise be copied (above).
         if (vcache_lookup(addr, size, buf, off)) return true;
+#endif
         heap_clean(addr, size);
         *buf = gc[k].buf;
         *off = o - ((uint64_t)k << gc_shift);
@@ -6350,7 +6393,9 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     }
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
     if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
+#ifndef __ORBIS__
     if (vcache_lookup(addr, size, buf, off)) return true;
+#endif
     heap_clean(addr, size);  // (read in place)
     *buf = gmem_buf;
     *off = addr - HEAP_BASE;

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -39,6 +40,8 @@ extern int32_t ps4_sceKernelReleaseDirectMemory(off_t start, size_t len) __asm__
 extern size_t ps4_sceKernelGetDirectMemorySize(void) __asm__("sceKernelGetDirectMemorySize");
 extern int32_t ps4_sceKernelMunmap(void *addr, size_t len) __asm__("sceKernelMunmap");
 extern int32_t ps4_sceKernelMprotect(const void *addr, size_t len, int32_t prot) __asm__("sceKernelMprotect");
+extern int32_t ps4_sceKernelQueryMemoryProtection(void *address, void **start, void **end, uint32_t *protection)
+    __asm__("sceKernelQueryMemoryProtection");
 extern int32_t ps4_sceKernelUsleep(uint32_t us) __asm__("sceKernelUsleep");
 
 // ---- ps4-kit heap configuration (runs before static constructors)
@@ -108,6 +111,159 @@ static bool page_is_committed(uint64_t addr) {
     return atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed) & (1u << (page & 7));
 }
 
+// ---- page write tracking (ps4_write_track.h): the heap's dirty pages, for the vertex cache and the texture upload
+// checks (plat_written_pages). Orbis has no write-watch: the CPU's own page protection tells instead. A 64 KiB block
+// is protected read-only for the CPU and keeps its GPU access; the store that faults is marked and the block gets its
+// write access back (ps4_fault_handler). The kit's driver imports the heap's guest addresses as the GPU's own, so the
+// GPU's page tables are not the CPU's: a protection change here costs the GPU nothing. LARECOMP_PS4_WT=sum: content
+// hashes instead (a protection fault that doesn't reach the handler); =off: no tracking (the copies stay).
+#include "ps4_write_track.h"
+
+static int ps4_wt_protect(uint64_t addr, uint64_t len, bool writable) {
+    // The GPU's access bits are always kept: the heap is imported into Vulkan with SCE_KERNEL_PROT_GPU_READ | GPU_WRITE,
+    // and a CPU-only protection change would take them away - the GPU then faults on every buffer it reads.
+    int32_t prot = (writable ? PS4_PROT_RW : 1) | PS4_PROT_GPU_RW;
+    return ps4_sceKernelMprotect((const void *)(uintptr_t)addr, (size_t)len, prot) == 0 ? 0 : -1;
+}
+
+static bool ps4_wt_mapped(uint64_t addr) {
+    return addr >= g_lo && addr < g_hi && page_is_committed(addr);
+}
+
+static uint32_t ps4_wt_protection(uint64_t addr) {
+    void *start = NULL, *end = NULL;
+    uint32_t prot = 0;
+    if (ps4_sceKernelQueryMemoryProtection((void *)(uintptr_t)addr, &start, &end, &prot) != 0) return 0;
+    return prot;
+}
+
+// Is a protection fault delivered intact? One page of our own goes read-only, a store there must fault with the fault
+// address at the page and must not land; the page then works again. The probe's store runs in its own function, so
+// the handler recognizes it by pc even when si_addr were something else (then the tracking falls back to hashes).
+static sigjmp_buf g_wt_probe_jmp;
+static volatile sig_atomic_t g_wt_probe_armed;
+static volatile uint64_t g_wt_probe_fa;
+
+static __attribute__((noinline)) void ps4_wt_probe_store(volatile uint8_t *p) { *p = 0x3c; }
+
+static bool ps4_wt_signal_probe(void) {
+    plat_crash_handler_install();  // (idempotent: plat_init already installed it)
+    const size_t len = 2 * PS4_COMMIT_PAGE;
+    void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return false;
+    // (64 KiB aligned and one whole 64 KiB page: the kernel's page size is 16 KiB, and mprotect wants whole pages)
+    volatile uint8_t *p = (volatile uint8_t *)(((uintptr_t)m + PS4_COMMIT_PAGE - 1) & ~(uintptr_t)(PS4_COMMIT_PAGE - 1));
+    *p = 0x5a;
+    bool hit = false;
+    uint64_t fa = 0;
+    if (!sigsetjmp(g_wt_probe_jmp, 1)) {
+        g_wt_probe_fa = 0;
+        g_wt_probe_armed = 1;
+        if (ps4_sceKernelMprotect((const void *)p, PS4_COMMIT_PAGE, 1) == 0) ps4_wt_probe_store(p);
+        g_wt_probe_armed = 0;
+    } else {
+        hit = true;
+        fa = g_wt_probe_fa;
+    }
+    ps4_sceKernelMprotect((const void *)p, PS4_COMMIT_PAGE, 3);
+    bool ok = hit && (fa >> 12) == ((uint64_t)(uintptr_t)p >> 12) && *p == 0x5a;
+    if (ok) { *p = 0x3c; ok = *p == 0x3c; }  // (write access is back)
+    munmap(m, len);
+    return ok;
+}
+
+void plat_soft_write_tracking(uint64_t lo, uint64_t hi) {
+    if (pwt_mode() != PWT_MODE_OFF) return;
+    const char *e = getenv("LARECOMP_SOFT_WRITE_TRACKING");
+    if (e && !atoi(e)) {
+        LOG("[ps4] page write tracking off (LARECOMP_SOFT_WRITE_TRACKING=0)\n");
+        return;
+    }
+    const char *m = getenv("LARECOMP_PS4_WT");
+    int mode = PWT_MODE_PROTECT;
+    bool forced = false;
+    if (m && *m) {
+        if (!strcmp(m, "sum")) mode = PWT_MODE_SUM;
+        else if (!strcmp(m, "auto")) mode = PWT_MODE_PROTECT;
+        else if (!strcmp(m, "off") || !atoi(m)) {
+            LOG("[ps4] page write tracking off (LARECOMP_PS4_WT=%s)\n", m);
+            return;
+        } else forced = true;
+    }
+    if (mode == PWT_MODE_PROTECT && !ps4_wt_signal_probe()) {
+        if (forced) {
+            LOG("[ps4] page write tracking off: a protected page's store doesn't reach the fault handler\n");
+            return;
+        }
+        // The hash fallback reads every tracked byte at every look - fine for a few vertex ranges, not for the texture
+        // upload checks, which then hash whole textures each frame (the very cost the page watch exists to avoid). So
+        // it is not chosen by itself: LARECOMP_PS4_WT=sum turns it on for a measurement (with LARECOMP_VK_TEX_WATCH=0
+        // when the textures are large), and play stays on the copies.
+        LOG("[ps4] page write tracking off: a protected page's store doesn't reach the fault handler "
+            "(LARECOMP_PS4_WT=sum: 64 KiB block hashes instead)\n");
+        return;
+    }
+    const char *s = getenv("LARECOMP_PS4_WT_SAMPLE");
+    uint32_t sample = s ? (uint32_t)strtoul(s, NULL, 0) : 0;
+    PwtOps ops = {ps4_wt_protect, ps4_wt_mapped, ps4_wt_protection};
+    // (only the hash mode hashes; a refused protection change stops the tracking rather than reading every texture's
+    // bytes at every upload check)
+    pwt_allow_sum = mode == PWT_MODE_SUM;
+    if (!pwt_start(lo, hi, ops, mode, sample)) {
+        LOG("[ps4] page write tracking off: no state for %llu MB\n", (unsigned long long)((hi - lo) >> 20));
+        return;
+    }
+    LOG("[ps4] page write tracking on (%s, 64 KiB blocks%s) over %llx-%llx\n",
+        mode == PWT_MODE_PROTECT ? "mprotect + SIGSEGV" : "content hashes", sample ? ", sampled" : "",
+        (unsigned long long)lo, (unsigned long long)hi);
+    if (sample && sample < PWT_BLOCK)
+        LOG("[ps4] page write tracking: only %u of %llu bytes of each block are hashed: a store past them is missed\n",
+            sample, (unsigned long long)PWT_BLOCK);
+}
+
+bool plat_write_tracking_live(void) { return pwt_live(); }
+
+// (Orbis has no kernel write-watch of its own to turn off: the soft tracking above, when on, is the only one)
+void plat_write_tracking_off(const char *why) { (void)why; }
+
+int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
+    uint64_t t0 = plat_now_ns();
+    uint32_t pg = (uint32_t)PWT_SUBPAGE;
+    int n = pwt_query(addr, size, pages, max, &pg);
+    uint64_t now = plat_now_ns();
+    if (page) *page = pg;
+    static uint64_t last_log, last_q, last_arms, last_faults, last_hashed, query_ns, guard_faults;
+    static int bad, max_faults = -1;
+    query_ns += now - t0;
+    // A look that faulted on thousands of blocks (the game rewrote most of what it draws) costs more in faults than the
+    // copies it saves. The vertex cache binds in place on PS4 when the tracking is off, so a storm is given up on.
+    if (max_faults < 0) {
+        const char *e = getenv("LARECOMP_PS4_WT_MAX_FAULTS");
+        max_faults = e ? atoi(e) : 4096;
+    }
+    uint64_t faults;
+    pwt_stats(NULL, NULL, &faults, NULL);
+    if (max_faults && n >= 0) {
+        if (faults - guard_faults > (uint64_t)max_faults) bad++;
+        else bad = 0;
+        if (bad > 32) {
+            LOG("[ps4] page write tracking off: %d looks each faulted on over %d blocks (LARECOMP_PS4_WT_MAX_FAULTS=0: "
+                "no limit)\n", bad, max_faults);
+            pwt_disable();
+        }
+    }
+    guard_faults = faults;
+    if (now - last_log > 5000000000ull && pwt_mode() != PWT_MODE_OFF) {
+        uint64_t q, arms, hashed;
+        pwt_stats(&q, &arms, &faults, &hashed);
+        LOG("[ps4] page write tracking, last 5 s: %llu looks, %llu blocks armed, %llu faults, %llu MB hashed, %.1f ms in looks\n",
+            (unsigned long long)(q - last_q), (unsigned long long)(arms - last_arms), (unsigned long long)(faults - last_faults),
+            (unsigned long long)((hashed - last_hashed) >> 20), (double)query_ns / 1e6);
+        last_log = now, last_q = q, last_arms = arms, last_faults = faults, last_hashed = hashed, query_ns = 0;
+    }
+    return n;
+}
+
 static bool map_guest_run(uint64_t base, uint64_t len, uint64_t align, off_t dmem_total, bool quiet) {
     off_t phys = 0;
     int32_t r = ps4_sceKernelAllocateDirectMemory(0, dmem_total, len, align, PS4_WB_ONION, &phys);
@@ -168,6 +324,9 @@ static bool commit_range_locked(uint64_t start, uint64_t end) {
         }
         atomic_fetch_add_explicit(&g_commit_bytes, len, memory_order_relaxed);
         if (in_heap) atomic_fetch_add_explicit(&g_heap_bytes, len, memory_order_relaxed);
+        // (just mapped and zeroed: what a look could have cached from these pages is stale, and they were never
+        // protected while unbacked)
+        pwt_note_committed(base, len);
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
         if (grouped) {
             uint64_t bit = UINT64_C(1) << ((base - heap_start) / PLAT_PS4_VERTEX_HEAP_GROUP);
@@ -230,6 +389,9 @@ void plat_commit(uint64_t addr, uint64_t size) {
 }
 
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
+    // (zeroing the heap is a write like any other: its blocks are opened and counted written first, one fault each
+    // otherwise)
+    pwt_os_write(lo, hi);
     pthread_mutex_lock(&g_commit_lock);
     if (lo < g_lo) lo = g_lo;
     if (hi > g_hi) hi = g_hi;
@@ -248,16 +410,24 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
     return true;
 }
 
-int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
-    (void)addr; (void)size; (void)pages; (void)max; (void)page;
-    return -1;  // no kernel write-watch on Orbis; RADV placed heap reads in place
-}
-
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     if (addr >= g_lo && addr < g_hi) plat_commit(addr, size);
     int32_t p = prot == PLAT_PROT_NONE ? 0 : prot == PLAT_PROT_READ ? 1 : 3;
+    if (addr >= g_lo + HEAP_OFF && addr + size <= g_lo + HEAP_OFF + HEAP_MAX) {
+        p |= PS4_PROT_GPU_RW;  // (the heap is imported into Vulkan with the GPU's access bits)
+        // (a debug watch page: tracking stops claiming its faults; a write access coming back counts as written)
+        if (prot == PLAT_PROT_RW) pwt_os_write(addr, size);
+        else pwt_unwatch(addr, size);
+    }
     return ps4_sceKernelMprotect((const void *)(uintptr_t)addr, size, p) == 0 ? 0 : -1;
 }
+
+// ---- OS writes into guest memory (runtime/services/fs.c): a page soft tracking protected is opened and counts as
+// written first, and looks stop protecting meanwhile (the kernel's copy into a read-only page would fail with EFAULT
+// instead of faulting: the store never reaches the signal handler).
+void plat_os_write(uint64_t addr, uint64_t size) { pwt_os_write(addr, size); }
+void plat_os_write_begin(uint64_t addr, uint64_t size) { pwt_hold_begin(addr, size); }
+void plat_os_write_end(void) { pwt_hold_end(); }
 
 // ---- time & scheduling
 uint64_t plat_now_ns(void) {
@@ -500,10 +670,19 @@ static struct sigaction g_prev_segv, g_prev_bus;
 static void ps4_fault_handler(int sig, siginfo_t *si, void *ctx) {
     // FreeBSD/Orbis siginfo_t places si_addr at byte offset 24 (matches ps4-kit's ps4_crashlog.cpp)
     uint64_t fa = si ? *(const uint64_t *)((const char *)si + 24) : 0;
-    if ((sig == SIGSEGV || sig == SIGBUS) && ps4_lazy_stack_fault(fa)) return;
-    if ((sig == SIGSEGV || sig == SIGBUS) && lazy_commit(fa)) return;
     ucontext_t *uc = (ucontext_t *)ctx;
     uint64_t pc = uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0;
+    // The tracking probe's own store (ps4_wt_signal_probe): recognized by pc, so a fault address the kernel reports
+    // differently doesn't end the process - the probe then falls back to content hashes.
+    if (g_wt_probe_armed && sig == SIGSEGV && si &&
+        pc >= (uint64_t)(uintptr_t)ps4_wt_probe_store && pc < (uint64_t)(uintptr_t)ps4_wt_probe_store + 64) {
+        g_wt_probe_fa = fa;
+        g_wt_probe_armed = 0;
+        siglongjmp(g_wt_probe_jmp, 1);
+    }
+    if ((sig == SIGSEGV || sig == SIGBUS) && ps4_lazy_stack_fault(fa)) return;
+    if ((sig == SIGSEGV || sig == SIGBUS) && lazy_commit(fa)) return;
+    if (sig == SIGSEGV && pwt_fault(fa)) return;  // (a store into a block the tracking protected: marked, reopened)
     uint64_t sp = uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0;
     uint64_t lr = (sp && (fa & ~0x3FFFull) != (sp & ~0x3FFFull)) ? *(uint64_t *)(uintptr_t)sp : 0;
     if (rt_fault_watch(fa, pc)) return;

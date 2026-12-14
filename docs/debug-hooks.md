@@ -344,6 +344,12 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_LOG_SKIPS` | 0 / 1 | Log skipped draws and dispatches and why. |
 | `LARECOMP_VK_DEVLOST_TRACE` | 0 / 1 | Log the steps before a device lost. |
 | `LARECOMP_WRITE_TRACKING` | 0 | Linux: turn off write tracking of guest memory. |
+| `LARECOMP_VTX_REUSE` | 0 / 1 | Vertex / index cache: one device-local buffer per range, refreshed only on the pages the CPU wrote. Default on where page write tracking works (Windows, Linux 6.7+, PS4); `0` binds in place / copies as before. PS4: only the ranges across two 16 MiB heap imports are cached (the ones that were copied every frame); a range inside one import is bound in place. |
+| `LARECOMP_VK_VCACHE` | 0 | The same switch as `LARECOMP_VTX_REUSE=0` (older name). |
+| `LARECOMP_PS4_WT` | `auto`, `mprotect`, `sum`, `off` | PS4 page write tracking: `mprotect` protects 64 KiB blocks read-only for the CPU (the GPU keeps its access) and counts the store that faults; `sum` hashes each block instead, for a console where the fault doesn't reach the handler (it reads every tracked byte at every look: measure with `LARECOMP_VK_TEX_WATCH=0`, not for play). `auto` (default) probes the fault and, if it is unusable, stays off (the copies); it never switches to hashes by itself. The log line `[ps4] page write tracking ...` names the choice. |
+| `LARECOMP_PS4_WT_SAMPLE` | bytes | `sum` only: hash just that many leading bytes of each 64 KiB block. A store past them is missed: measurement, not play. |
+| `LARECOMP_PS4_WT_MAX_FAULTS` | blocks | A look that faults on more than this many blocks (default 4096) is a rewrite, not reuse; after 32 in a row the tracking turns itself off and the vertex cache binds in place. `0`: no limit. |
+| `LARECOMP_SOFT_WRITE_TRACKING` | 0 | Turn the soft (protection / hash) page tracking off on Linux and PS4. |
 
 On PS4, build with `-DRETRI_PS4_INDEXED_VERTEX_PREFIX=ON` to test direct bindings for indexed draws whose vertex ranges
 fit in one imported heap chunk. Use the captured indices to bound a copied draw, or the full 16-bit range for live indices. The Vulkan log reports how many prefix binds were accepted and how much

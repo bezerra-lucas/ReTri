@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - PS4: render the 3D scene at 75% of the display in Auto, with bilinear upscaling.
 - PS4: reuse the startup RomFS walk at the first game mount.
 - PS4: start scanning cosmetic textures after the splash and reuse small vertex ranges and zero uniforms where possible.
+- PS4: track heap page writes to reuse vertex and index ranges across imported chunks, instead of copying them every frame.
 - PS4: log the package version and track where the renderer stages data.
 - PS4: copy small compute results within imported heap chunks on the GPU when a uniform can use the copy.
 - PS4: run common single-precision vector multiply-adds in AVX, with fused library arithmetic for edge cases.

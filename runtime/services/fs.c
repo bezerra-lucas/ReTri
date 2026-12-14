@@ -67,8 +67,7 @@ static uint64_t base_size(void) {
 }
 
 // n bytes of the base image at off (past its end: zeros)
-static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
-    plat_os_write((uint64_t)(uintptr_t)dst_, n);
+static ssize_t base_pread_(void *dst_, uint64_t n, uint64_t off) {
     if (g_base_fd >= 0) return pread(g_base_fd, dst_, n, (off_t)off);
     uint8_t *dst = dst_;
     uint64_t end = off + n;
@@ -103,7 +102,6 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
         uint64_t a = off > f->start ? off : f->start, b = end < f->start + f->size ? end : f->start + f->size;
         if (a >= b) continue;
         int fd = base_file_fd(i);
-        plat_os_write((uint64_t)(uintptr_t)(dst + (a - off)), b - a);
         ssize_t got = fd > 0 ? pread(fd, dst + (a - off), b - a, (off_t)(a - f->start)) : -1;
         if (got != (ssize_t)(b - a)) {
             pthread_mutex_unlock(&g_base_lock);
@@ -117,6 +115,16 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
     }
     pthread_mutex_unlock(&g_base_lock);
     return (ssize_t)n;
+}
+
+// The kernel writes the read into guest memory: soft tracking opens the pages and counts them written first, and stops
+// protecting meanwhile (a copy into a read-only page fails with EFAULT instead of faulting: no store reaches the
+// handler). PS4: plat_written_pages would otherwise report a page the OS wrote as clean (runtime/platform/ps4.c).
+static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
+    plat_os_write_begin((uint64_t)(uintptr_t)dst_, n);
+    ssize_t r = base_pread_(dst_, n, off);
+    plat_os_write_end();
+    return r;
 }
 
 static void base_close(void) {
@@ -522,8 +530,9 @@ static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
                 if (want) {
                     pthread_mutex_lock(&g_ov_lock);
                     int fd = ov_file_fd(i);
-                    plat_os_write((uint64_t)(uintptr_t)(dst + done), want);
+                    plat_os_write_begin((uint64_t)(uintptr_t)(dst + done), want);
                     r = fd < 0 ? -1 : pread(fd, dst + done, want, (off_t)in);
+                    plat_os_write_end();
                     if (fd >= 0 && r != (ssize_t)want && !ov[i].warned) {
                         LOG("[fs] ERROR: short read of randomizer file %s at %llu (%lld of %llu bytes, %s): zeros "
                             "there\n", ov[i].path, (unsigned long long)in, (long long)r, (unsigned long long)want,
@@ -874,8 +883,9 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (!b || off < 0 || size < 0) { resp->result = MAKE_RESULT(2, 6001); break; }
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         if (f->dropped && f->fd < 0) { OUT(int64_t, 0) = 0; resp_size(resp, 8); break; }  // (nothing open: empty)
-        plat_os_write(b->addr, (uint64_t)size);
+        plat_os_write_begin(b->addr, (uint64_t)size);
         ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        plat_os_write_end();
         if (n < 0) resp->result = errno_result();
         if (n > 0 && !f->scratch && strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);

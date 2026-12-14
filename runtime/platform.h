@@ -68,10 +68,11 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi);
 // reset for the range. Returns the count (max: maybe more), or -1 where there is no tracking (macOS, older Linux).
 // Page size: *page.
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
-#ifdef __linux__
+#if defined(__linux__) || defined(__ORBIS__)
 void plat_write_tracking_off(const char *why);  // tracking off from now on (unless LARECOMP_WRITE_TRACKING=1)
-// Tracking of [lo, hi) by mprotect + SIGSEGV instead (memory the kernel's can't watch: the heap as driver memory);
-// LARECOMP_SOFT_WRITE_TRACKING=0: off
+// Tracking of [lo, hi) by mprotect + SIGSEGV (memory the kernel's can't watch: the heap as driver memory), or on PS4
+// by its page protection + the SIGSEGV handler, with 64 KiB content hashes instead when a protection fault doesn't
+// reach the handler intact. LARECOMP_SOFT_WRITE_TRACKING=0: off
 void plat_soft_write_tracking(uint64_t lo, uint64_t hi);
 // The OS is about to write [addr, addr+size) (a file read into guest memory): pages soft tracking protected are opened
 // and count as written first (a write by the OS on a protected page would fail instead of faulting)
@@ -86,6 +87,13 @@ static inline void plat_os_write_begin(uint64_t addr, uint64_t size) { (void)add
 static inline void plat_os_write_end(void) {}
 static inline void plat_write_tracking_off(const char *why) { (void)why; }
 static inline void plat_soft_write_tracking(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
+#endif
+// Whether page write tracking still works: the PS4's soft tracking turns itself off when a protection change fails
+// (then the callers copy / upload as without tracking). Elsewhere always true.
+#if defined(__ORBIS__)
+bool plat_write_tracking_live(void);
+#else
+static inline bool plat_write_tracking_live(void) { return true; }
 #endif
 // CPU data cache maintenance for memory a GPU reads or writes without snooping the CPU's caches (aarch64 Linux, where
 // EL0 may use DC CVAC / DC CIVAC; elsewhere nothing). Clean: what the CPU wrote reaches memory. Clean + invalidate:
