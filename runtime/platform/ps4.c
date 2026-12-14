@@ -361,6 +361,15 @@ void plat_init(void) {
     if (setenv("LARECOMP_VK_PROF", "1", 1) == 0) LOG("[ps4] detailed Vulkan profiling enabled\n");
     else LOG("[ps4] could not enable detailed Vulkan profiling\n");
 #endif
+#ifdef RETRI_PS4_ASYNC_RENDER_PROBE
+    // Keep Vulkan calls with the translator to remove the second queue handoff at present.
+    // Keep command-list submission granularity the same as the inline-translation build.
+    setenv("LARECOMP_VK_RECORDER", "0", 0);
+    setenv("LARECOMP_CHUNK_PASSES", "0", 0);
+    setenv("LARECOMP_RENDER_THREAD", "1", 0);
+    setenv("LARECOMP_HANG_DUMP", "4", 0);
+    LOG("[ps4] asynchronous render probe enabled\n");
+#endif
     ps4kit_set_log(ps4_video_log);
     plat_dmem_aliasing();  // (idempotent; already on from the constructor - see above)
     tracef("[retri] direct memory aliasing %s", g_dmem_aliasing > 0 ? "on" : "refused");

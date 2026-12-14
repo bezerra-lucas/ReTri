@@ -328,6 +328,7 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_VK_RECORDER` | 0 / 1 | Record Vulkan commands on a separate thread. Default on, except on Mali. |
 | `LARECOMP_VK_PIPELINE_BINARY` | 0 / 1 | Our own pipeline binaries cache. Default on for AMD drivers only. |
 | `LARECOMP_VK_DYN_VERTEX` | 0 | Keep the vertex layout in each pipeline instead of dynamic vertex input. |
+| PS4 build option `RETRI_PS4_ASYNC_RENDER_PROBE` | OFF, ON | Compare separate command translation with Vulkan recording on the same worker. Uses one submission per command list and a 4-second hang dump by default. |
 | `LARECOMP_VK_COPY_VERTICES` | set | Copy guest vertex and index ranges before drawing. Any value enables this reference path. |
 | `LARECOMP_VK_OPT_FS` | 0 / 1 | Run spirv-opt on fragment and compute shaders. Default on for Mali. |
 | `LARECOMP_VK_NO_SPIRV_CACHE` | 1 | Don't use the SPIR-V disk cache. |
