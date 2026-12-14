@@ -7,16 +7,27 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'runtime/nvn/vulkan/exec.c').read_text()
-start = source.index('static bool ps4_bind_indexed_vertex_prefix(')
-end = source.index('\n}\n', start) + 3
+start = source.index('static VkSpan ps4_snapshot_indices(')
+prefix = source.index('static bool ps4_bind_indexed_vertex_prefix(', start)
+end = source.index('\n}\n', prefix) + 3
 harness = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef struct { uint64_t addr, size; } Range;
 typedef uint64_t VkBuffer, VkDeviceSize;
+typedef uint16_t __attribute__((aligned(1), may_alias)) u16u;
+typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
+typedef struct { VkBuffer buf; VkDeviceSize off; void *ptr; } VkSpan;
+static uint8_t snapshot[256];
+static VkSpan vk_transient(uint64_t size, uint64_t align) {
+    assert(size <= sizeof snapshot && align == 4);
+    memset(snapshot, 0xcc, sizeof snapshot);
+    return (VkSpan){17, 0, snapshot};
+}
 static uint64_t stat_vertex_prefix_tries, stat_vertex_prefix_hits;
 static bool gc_lazy = true, mirror, copy;
 static int heap_cc;
@@ -42,41 +53,57 @@ int main(void) {
     VkBuffer buf = 0;
     VkDeviceSize off = 0;
     Range v = {chunk - bound + 1, 2 * bound};   // starts in one chunk, all possible fetches fit
-    assert(ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     assert(seen == bound && buf == 1 && off == chunk - bound);
     assert(stat_vertex_prefix_tries == 1 && stat_vertex_prefix_hits == 1);
 
     v.addr++;   // the last byte of the conservative prefix would cross the chunk
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     copy = true;
     v.addr--;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     copy = false;
     assert(stat_vertex_prefix_tries == 3 && stat_vertex_prefix_hits == 1);
 
     v.size = bound;  // the existing full-range bind already handles this case
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     v.size = 2 * bound;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, -1, &buf, &off));
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, INT32_MAX, &buf, &off));
-    assert(!ps4_bind_indexed_vertex_prefix((Range){0, v.size}, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, -1, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, INT32_MAX, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix((Range){0, v.size}, stride, UINT16_MAX, base, &buf, &off));
     gc_lazy = false;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     gc_lazy = true; mirror = true;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     mirror = false; heap_cc = 1;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     heap_cc = -1;
-    assert(!ps4_bind_indexed_vertex_prefix(v, stride, base, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, UINT16_MAX, base, &buf, &off));
     assert(stat_vertex_prefix_tries == 3 && stat_vertex_prefix_hits == 1);
     heap_cc = 0;
     // A zero stride keeps the range small even at the largest signed base vertex.
     const int32_t last_base = INT32_MAX - UINT16_MAX;
-    assert(ps4_bind_indexed_vertex_prefix(v, 0, last_base, &buf, &off));
+    assert(ps4_bind_indexed_vertex_prefix(v, 0, UINT16_MAX, last_base, &buf, &off));
     assert(seen == 2047 + 32);
-    assert(!ps4_bind_indexed_vertex_prefix(v, 0, last_base + 1, &buf, &off));
+    assert(!ps4_bind_indexed_vertex_prefix(v, 0, UINT16_MAX, last_base + 1, &buf, &off));
     assert(stat_vertex_prefix_tries == 4 && stat_vertex_prefix_hits == 2);
-    puts("PASS: indexed vertex range, chunk boundaries, signed base limits and fallback");
+    const uint16_t src16[] = {4, UINT16_MAX, 912, 0x1122, 0x3344};
+    const uint32_t src32[] = {47, UINT32_MAX, 94000, 0x99887766};
+    uint8_t unaligned[sizeof src32 + 1];
+    uint32_t legacy, exact;
+    memcpy(unaligned + 1, src16, sizeof src16);
+    VkSpan span = ps4_snapshot_indices(unaligned + 1, 3, 2, UINT16_MAX, &legacy, &exact);
+    assert(span.ptr == snapshot && legacy == 912 && exact == UINT16_MAX);
+    assert(memcmp(snapshot, src16, sizeof src16) == 0 && snapshot[sizeof src16] == 0xcc);
+    memcpy(unaligned + 1, src32, sizeof src32);
+    span = ps4_snapshot_indices(unaligned + 1, 3, 4, UINT32_MAX, &legacy, &exact);
+    assert(span.ptr == snapshot && legacy == 94000 && exact == UINT32_MAX);
+    assert(memcmp(snapshot, src32, sizeof src32) == 0 && snapshot[sizeof src32] == 0xcc);
+    assert(!ps4_bind_indexed_vertex_prefix(v, stride, exact, 0, &buf, &off));
+    const uint64_t wide_bound = 94000ull * stride + 2047 + 32;
+    assert(ps4_bind_indexed_vertex_prefix((Range){chunk - wide_bound + 1, chunk}, stride, 94000, 0, &buf, &off));
+    assert(seen == wide_bound);
+    puts("PASS: indexed vertex bounds, index snapshots with restart markers, chunk boundaries and fallback");
 }
 '''
 build = root / 'build'

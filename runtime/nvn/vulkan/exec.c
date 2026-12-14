@@ -65,7 +65,7 @@ static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
 #ifdef RETRI_PS4_INDEXED_VERTEX_PREFIX
-static uint64_t stat_vertex_prefix_tries, stat_vertex_prefix_hits;
+static uint64_t stat_vertex_prefix_tries, stat_vertex_prefix_hits, stat_vertex_index_snapshots;
 #endif
 #endif
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
@@ -1301,7 +1301,10 @@ const char *renderer_stats(void) {
     stats_len = strlen(stats_text);
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indexed vertex prefixes %llu/%llu bound",
              (unsigned long long)stat_vertex_prefix_hits, (unsigned long long)stat_vertex_prefix_tries);
-    stat_vertex_prefix_hits = stat_vertex_prefix_tries = 0;
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", index snapshots %llu",
+             (unsigned long long)stat_vertex_index_snapshots);
+    stat_vertex_prefix_hits = stat_vertex_prefix_tries = stat_vertex_index_snapshots = 0;
 #endif
 #endif
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
@@ -6265,12 +6268,45 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
 }
 
 #if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
-static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, int32_t base_vertex, VkBuffer *buf, VkDeviceSize *off) {
+// Derive the bound from the same index values written to the GPU's snapshot. Keep the old restart-aware
+// maximum for the copy fallback. The bound includes restart markers so it never depends on pipeline restart state.
+static VkSpan ps4_snapshot_indices(const void *src, uint32_t count, uint32_t isz, uint32_t restart,
+                                   uint32_t *copy_max, uint32_t *bind_max) {
+    uint64_t bytes = (uint64_t)count * isz;
+    VkSpan span = vk_transient(bytes + 4, 4);
+    uint32_t largest = 0, used = 0;
+    if (isz == 2) {
+        const u16u *in = src;
+        uint16_t *out = span.ptr;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t value = in[i];
+            out[i] = (uint16_t)value;
+            if (value > used && value != (uint16_t)restart) used = value;
+            if (value > largest) largest = value;
+        }
+    } else {
+        const u32u *in = src;
+        uint32_t *out = span.ptr;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t value = in[i];
+            out[i] = value;
+            if (value > used && value != restart) used = value;
+            if (value > largest) largest = value;
+        }
+    }
+    memcpy((uint8_t *)span.ptr + bytes, (const uint8_t *)src + bytes, 4);
+    *copy_max = used;
+    *bind_max = largest;
+    return span;
+}
+
+static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, uint32_t max_index, int32_t base_vertex,
+                                           VkBuffer *buf, VkDeviceSize *off) {
     if (!v.addr || !gc_lazy || heap_cc != 0 || gmir_on() || base_vertex < 0 ||
-        base_vertex > INT32_MAX - UINT16_MAX) return false;
-    // Cover any 16-bit index the GPU can see, even one written after translation. Allow every legal attribute
-    // offset and a whole attribute of up to 32 bytes. guest_direct checks that one imported chunk covers it.
-    uint64_t last = UINT16_MAX + (uint64_t)base_vertex;
+        max_index > (uint32_t)(INT32_MAX - base_vertex)) return false;
+    // Allow every legal attribute offset and a whole attribute of up to 32 bytes.
+    // guest_direct checks that one imported chunk covers the entire prefix.
+    uint64_t last = max_index + (uint64_t)base_vertex;
     uint64_t size = last * stride + g_vk.props.limits.maxVertexInputAttributeOffset + 32;
     if (size >= v.size) return false;
     stat_vertex_prefix_tries++;
@@ -8217,6 +8253,10 @@ static void draw_(CmdRec *r, bool indexed) {
     bool use_index = indexed || !native;
     const void *scan_src = NULL;  // deferred index scan (direct index buffer)
     uint32_t scan_isz = 0, scan_restart = 0;
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+    uint32_t snapshot_max = 0;
+    bool index_snapshot = false;
+#endif
     if (!indexed) {
         first = (uint32_t)r->x[1]; base_inst = (uint32_t)r->x[3]; inst = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 1;
         max_index = first + count;
@@ -8240,15 +8280,31 @@ static void draw_(CmdRec *r, bool indexed) {
             if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+                ib = ps4_snapshot_indices(src, count, isz, restart, &max_index, &snapshot_max);
+                index_snapshot = true;
+#else
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
                 if (isz == 2) { const uint16_t *s = src; for (uint32_t i = 0; i < count; i++) if (s[i] > max_index && s[i] != (uint16_t)restart) max_index = s[i]; }
                 else { const uint32_t *s = src; for (uint32_t i = 0; i < count; i++) if (s[i] > max_index && s[i] != restart) max_index = s[i]; }
+#endif
             }
         } else if (native) {  // 8-bit indices: widen to 16
             ib = vk_transient((uint64_t)count * 2 + 4, 4);
             uint16_t *w = ib.ptr;
             const uint8_t *s = src;
-            for (uint32_t i = 0; i < count; i++) { w[i] = s[i] == 0xFF && st.prim_restart ? 0xFFFF : s[i]; if (s[i] > max_index && w[i] != 0xFFFF) max_index = s[i]; }
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t value = s[i];
+                uint16_t index = value == 0xFF && st.prim_restart ? 0xFFFF : value;
+                w[i] = index;
+                if (value > max_index && index != 0xFFFF) max_index = value;
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+                if (index > snapshot_max) snapshot_max = index;
+#endif
+            }
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+            index_snapshot = true;
+#endif
             itype_vk = VK_INDEX_TYPE_UINT16;
             icount = count;
         } else {
@@ -8256,6 +8312,10 @@ static void draw_(CmdRec *r, bool indexed) {
             for (uint32_t i = 0; i < icount; i++) if (e[i] > max_index) max_index = e[i];
             ib = vk_transient_copy(e, (uint64_t)icount * 4 + 4, 4);
             free(e);
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+            snapshot_max = max_index;
+            index_snapshot = true;
+#endif
         }
         if (!scan_src) {
             max_index += 1;
@@ -8271,6 +8331,9 @@ static void draw_(CmdRec *r, bool indexed) {
     stat_index_bytes += stat_upload_bytes - start_upload;
     start_upload = stat_upload_bytes;
 #endif
+#if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
+    if (index_snapshot && icount) stat_vertex_index_snapshots++;
+#endif
     // ---- vertex streams: the range this draw can read, copied once per submission
     for (int s = 0; s < 17; s++) {
         if (!(vl.used_streams & (1u << s))) continue;
@@ -8284,8 +8347,12 @@ static void draw_(CmdRec *r, bool indexed) {
             VkDeviceSize doff;
             bool direct = v.addr && v.size && guest_direct(0, v.addr, v.size, &dbuf, &doff);
 #if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
-            if (!direct && indexed && native && r->x[1] == 1 && icount && !vl.divisor[s])
-                direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], base_vertex, &dbuf, &doff);
+            if (!direct && indexed && icount && !vl.divisor[s]) {
+                // Without a snapshot, only the full 16-bit range proves the bound without reading live indices.
+                if (index_snapshot || itype_vk == VK_INDEX_TYPE_UINT16)
+                    direct = ps4_bind_indexed_vertex_prefix(v, vl.stride[s], index_snapshot ? snapshot_max : UINT16_MAX,
+                                                           base_vertex, &dbuf, &doff);
+            }
 #endif
             if (direct) {
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;

@@ -344,8 +344,8 @@ The per-GPU default switches are explained, with the GPUs they were tested on, i
 | `LARECOMP_VK_DEVLOST_TRACE` | 0 / 1 | Log the steps before a device lost. |
 | `LARECOMP_WRITE_TRACKING` | 0 | Linux: turn off write tracking of guest memory. |
 
-On PS4, build with `-DRETRI_PS4_INDEXED_VERTEX_PREFIX=ON` to test direct bindings for 16-bit indexed draws whose
-vertex ranges fit in one imported heap chunk. The Vulkan log reports how many prefix binds were accepted and how much
+On PS4, build with `-DRETRI_PS4_INDEXED_VERTEX_PREFIX=ON` to test direct bindings for indexed draws whose vertex ranges
+fit in one imported heap chunk. Use the captured indices to bound a copied draw, or the full 16-bit range for live indices. The Vulkan log reports how many prefix binds were accepted and how much
 vertex data was staged. Compare the same save and route with the option off.
 
 Build a PS4 diagnostic package with `-DRETRI_PS4_RENDER_PROFILE=ON` for the detailed Vulkan stage timings in
