@@ -27,6 +27,8 @@ typedef struct LasgenOptions {
     int limit;           // only the first `limit` functions (0: all; testing)
     bool new_chunk_bounds;           // cut by size and write the cuts to bounds_file
     const char *bounds_file;         // runtime/gen/chunk_bounds.inc (new_chunk_bounds only)
+    const char *hot_regs;            // hot_functions_*.txt: keep hot functions' registers in locals (NULL: off; the
+                                     // LARECOMP_HOT_REGS environment variable says the same when this is NULL)
     // Each line the generator reports ("main: progress 120/45000 files 3" and the like), or NULL for stderr.
     void (*log)(void *ud, const char *line);
     void *ud;

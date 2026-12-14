@@ -324,6 +324,9 @@ class Module {
     std::vector<uint32_t> words;
     Lifter lifter;
 
+    // --hot-regs: guest addresses whose functions keep their registers in locals between calls (gen.hot_registers)
+    std::set<uint64_t> hot;
+
     // struct.unpack_from('<I', gen.nso.image, a - gen.base)[0] (what patches.py reads)
     uint32_t image_word(uint64_t a) const { return nso.u32(a - base); }
     bool in_text(uint64_t a) const { return lo <= a && a < hi && a % 4 == 0; }

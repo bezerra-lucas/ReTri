@@ -141,3 +141,7 @@ command-line tool (`make gen GEN=generated-eow` uses it). `tools/gen.py` and its
 was ported from, kept until the port has shipped: a generator, patch or chunk-cut change goes into both, and
 `tools/test_gen_cpp.py build/lasgen <extracted folder> --game eow` must report the C identical (gen.py needs a Python
 with unicorn, capstone and lz4).
+
+`--hot-regs` (or `LARECOMP_HOT_REGS`) keeps the `x` registers a hot function uses in locals between calls: see
+[hot-registers.md](docs/hot-registers.md) for the subset it is safe with, the sync points and the cost, and
+`tools/test_hot_regs.py` for the check that the cached C is the old C and nothing else.
