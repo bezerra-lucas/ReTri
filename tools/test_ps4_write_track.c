@@ -5,7 +5,9 @@
 //   clang -O2 -pthread tools/test_ps4_write_track.c -o build/test-ps4-write-track && build/test-ps4-write-track
 // Needs 4 KiB pages (Linux, or macOS with -arch x86_64).
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,7 +113,9 @@ static bool reported_page(uint64_t off) {
 
 static void test_protect(void) {
     heap_setup(PWT_MODE_PROTECT, true);
-    CHECK(frame() == 0, "a clean heap reported pages");
+    long first = frame();
+    CHECK(first == (long)(HEAP_SIZE / PWT_SUBPAGE), "the first look after arming must refresh the whole heap, got %ld", first);
+    CHECK(frame() == 0, "a clean armed heap reported pages");
     CHECK(pwt_mode() == PWT_MODE_PROTECT, "the tracking fell back to hashes");
     // A store in the middle of a block: the whole block is reported (64 KiB granularity), and the cache catches up.
     g_heap[0x12345] ^= 0xff;
@@ -230,6 +234,66 @@ static void test_stress(int mode, unsigned seed, int frames) {
     printf("stress %s, %d frames: ok\n", mode == PWT_MODE_PROTECT ? "protect" : "sum", frames);
 }
 
+#define CONC_WRITERS 2
+
+typedef struct {
+    unsigned id;
+    _Atomic int *stop;
+    _Atomic uint64_t *writes;
+} WriterArg;
+
+static void *writer_thread(void *arg) {
+    WriterArg *w = arg;
+    const uint64_t blocks_per = BLOCKS / CONC_WRITERS;
+    uint32_t seed = 0x9E3779B9u * (w->id + 1);
+    while (!atomic_load_explicit(w->stop, memory_order_relaxed)) {
+        seed = seed * 1664525u + 1013904223u;
+        uint64_t block = (uint64_t)w->id * blocks_per + (seed % blocks_per);
+        uint64_t off = block * PWT_BLOCK + ((seed >> 8) % PWT_BLOCK);
+        volatile uint8_t *p = (volatile uint8_t *)(g_heap + off);
+        *p = (uint8_t)(*p ^ (seed | 1u));
+        atomic_fetch_add_explicit(w->writes, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+// Concurrent writers fault and reopen blocks while the look thread arms, queries and refreshes the cache. No deadlock
+// (the run finishes), every query succeeds, and after the writers stop the final look refreshes every page whose write
+// could have been missed - the cached copy must equal the heap.
+static void test_concurrent(void) {
+    heap_setup(PWT_MODE_PROTECT, true);
+    CHECK(frame() == (long)(HEAP_SIZE / PWT_SUBPAGE), "the first look after arming must refresh the whole heap");
+    CHECK(frame() == 0, "a clean armed heap reported pages before the concurrent stress");
+    static uint64_t pages[HEAP_SIZE / PWT_SUBPAGE];
+    pthread_t th[CONC_WRITERS];
+    WriterArg wa[CONC_WRITERS];
+    _Atomic int stop = 0;
+    _Atomic uint64_t writes = 0, reported = 0;
+    for (unsigned i = 0; i < CONC_WRITERS; i++) {
+        wa[i] = (WriterArg){.id = i, .stop = &stop, .writes = &writes};
+        CHECK(pthread_create(&th[i], NULL, writer_thread, &wa[i]) == 0, "writer thread %u did not start", i);
+    }
+    for (int iter = 0; iter < 300; iter++) {
+        uint32_t pg = 0;
+        int n = pwt_query((uint64_t)(uintptr_t)g_heap, HEAP_SIZE, pages, (int)(HEAP_SIZE / PWT_SUBPAGE), &pg);
+        CHECK(n >= 0 && pg == PWT_SUBPAGE, "concurrent look %d failed: n=%d mode=%d live=%d", iter, n, pwt_mode(), pwt_live());
+        for (int i = 0; i < n; i++) {
+            uint64_t off = pages[i] - (uint64_t)(uintptr_t)g_heap;
+            CHECK(off + PWT_SUBPAGE <= HEAP_SIZE, "concurrent look reported page outside the heap");
+            memcpy(g_shadow + off, g_heap + off, PWT_SUBPAGE);
+        }
+        atomic_fetch_add_explicit(&reported, (uint64_t)n, memory_order_relaxed);
+    }
+    atomic_store_explicit(&stop, 1, memory_order_relaxed);
+    for (unsigned i = 0; i < CONC_WRITERS; i++) CHECK(pthread_join(th[i], NULL) == 0, "writer thread %u did not join", i);
+    uint64_t nw = atomic_load_explicit(&writes, memory_order_relaxed);
+    CHECK(nw > 0, "the writers wrote nothing");
+    long n = frame();
+    CHECK(pwt_mode() == PWT_MODE_PROTECT, "concurrent stress left protect mode (mode %d)", pwt_mode());
+    printf("concurrent protect: ok (%llu writes, %llu pages reported under stress, %ld final)\n",
+           (unsigned long long)nw, (unsigned long long)atomic_load_explicit(&reported, memory_order_relaxed), n);
+}
+
 int main(void) {
     install_handler();
     uint8_t *raw = mmap(NULL, HEAP_SIZE + PWT_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -258,6 +322,7 @@ int main(void) {
 
     test_stress(PWT_MODE_PROTECT, 1234, 300);
     test_stress(PWT_MODE_SUM, 5678, 60);
+    test_concurrent();
     pwt_stop();
     printf("PASS\n");
     return 0;

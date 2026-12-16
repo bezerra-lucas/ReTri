@@ -56,6 +56,9 @@ uint64_t plat_place_guest(uint64_t size);
 // Make sure [addr, addr+size) inside the guest window is backed (before the OS itself writes there, e.g.
 // file reads); a no-op where the whole window is backed from the start.
 void plat_commit(uint64_t addr, uint64_t size);
+#ifdef __ORBIS__
+bool plat_guest_committed(uint64_t addr, uint64_t size);
+#endif
 #if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
 #define PLAT_PS4_VERTEX_HEAP_GROUP (64ull << 20)
 // Whether the aligned group at this guest heap offset has one direct-memory mapping.
@@ -131,7 +134,7 @@ uint64_t plat_mem_used_bytes(void);  // this process's memory in use (0: unknown
 // hybrid CPU, a preference for the performance cores (selected CPU sets); on Linux with big and little cores (arm64
 // big.LITTLE, Intel hybrid), its affinity limited to the big ones. PS4 reserves separate cores for the guest frame and Vulkan recorder.
 // LARECOMP_PCORE=0: off. Elsewhere a no-op.
-enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };
+enum { PLAT_PERF_GAME = 0, PLAT_PERF_RENDER = 1, PLAT_PERF_VSYNC = 2, PLAT_PERF_RECORDER = 3 };
 #if defined(_WIN32) || defined(__linux__) || defined(__ORBIS__)
 void plat_thread_perf_core(int role);
 #else

@@ -20,6 +20,7 @@
 // guest threads' kernel waits - so a hang explains itself.
 #include "rqueue.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -82,11 +83,6 @@ static void start(void) {
     if (getenv("LARECOMP_RQ_START_DELAY_MS")) usleep((unsigned)atoi(getenv("LARECOMP_RQ_START_DELAY_MS")) * 1000u);  // (test: the race)
     const char *e = getenv("LARECOMP_RENDER_THREAD");
     int want = !e || atoi(e) != 0;
-#ifdef __ORBIS__
-    /* PS4: the render thread stopped translating while a present was pending (fence "its list not translated
-     * yet", queued/done frozen) and the frame waited forever. On the game thread there is no such handoff. */
-    if (!e) want = 0;
-#endif
     if (want) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -210,7 +206,13 @@ static void wait_until(pthread_cond_t *cv, bool (*ready)(uint64_t), uint64_t arg
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 50000000;
         if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(cv, &lock, &ts);
+        int rc = pthread_cond_timedwait(cv, &lock, &ts);
+        if (rc != 0 && rc != ETIMEDOUT) {
+            pthread_mutex_unlock(&lock);
+            struct timespec sl = {0, 1000000};
+            nanosleep(&sl, NULL);
+            pthread_mutex_lock(&lock);
+        }
         if (!what) continue;
         uint64_t now = plat_now_ns();
         if (!t0) t0 = now;

@@ -81,6 +81,7 @@ void SDL_DelayPrecise(Uint64 ns) {
         if (now >= target) break;
         uint64_t rem = target - now;
         if (rem > 200000ull) ps4_shim_sceKernelUsleep((uint32_t)((rem - 100000ull) / 1000ull));
+        else if (rem > 50000ull) ps4_shim_sceKernelUsleep((uint32_t)((rem - 20000ull) / 1000ull));
         else __asm__ volatile("pause");
     }
 }

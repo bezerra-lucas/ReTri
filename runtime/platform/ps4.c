@@ -111,6 +111,14 @@ static bool page_is_committed(uint64_t addr) {
     return atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed) & (1u << (page & 7));
 }
 
+bool plat_guest_committed(uint64_t addr, uint64_t size) {
+    if (!size || addr < g_lo || addr >= g_hi || size > g_hi - addr) return false;
+    uint64_t end = addr + size;
+    for (uint64_t page = addr & ~(PS4_COMMIT_PAGE - 1); page < end; page += PS4_COMMIT_PAGE)
+        if (!page_is_committed(page)) return false;
+    return true;
+}
+
 // ---- page write tracking (ps4_write_track.h): the heap's dirty pages, for the vertex cache and the texture upload
 // checks (plat_written_pages). Orbis has no write-watch: the CPU's own page protection tells instead. A 64 KiB block
 // is protected read-only for the CPU and keeps its GPU access; the store that faults is marked and the block gets its
@@ -508,9 +516,10 @@ void plat_dmem_aliasing(void) {
 // Separate the frame thread and Vulkan recorder from the guest's background work.
 extern void *retri_sce_pthread_self(void) __asm__("scePthreadSelf");
 extern int retri_sce_pthread_setaffinity(void *thread, uint64_t mask) __asm__("scePthreadSetaffinity");
-#define CORE_GUEST  0x0Fu
-#define CORE_GAME   0x10u
-#define CORE_RENDER 0x20u
+#define CORE_GUEST    0x07u
+#define CORE_RECORDER 0x08u
+#define CORE_GAME     0x10u
+#define CORE_RENDER   0x20u
 
 static bool ps4_affinity_enabled(void) {
     const char *value = getenv("LARECOMP_PCORE");
@@ -528,8 +537,9 @@ static void ps4_set_affinity(uint64_t mask) {
 
 void plat_thread_perf_core(int role) {
     if (!ps4_affinity_enabled()) return;
-    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_RENDER};
-    static const int priorities[] = {400, 340, 310};
+    if (role < 0 || role >= 4) return;
+    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_RENDER, CORE_RECORDER};
+    static const int priorities[] = {400, 340, 310, 340};
     ps4_set_affinity(masks[role]);
     ps4_kit_set_thread_priority(priorities[role]);
 }
@@ -568,6 +578,32 @@ void plat_init(void) {
     setvbuf(stderr, NULL, _IONBF, 0);
     setvbuf(stdout, NULL, _IONBF, 0);
     LOG("[ps4] package %s\n", RETRI_PS4_PACKAGE_VERSION);
+    // Unattended tests: /data/retri/bench.cfg holds KEY=VALUE lines (LARECOMP_* only) applied to the
+    // environment before the runtime reads its options. Uploading a new file is enough to change a run.
+    {
+        FILE *bf = fopen("/data/retri/bench.cfg", "rb");
+        if (bf) {
+            char line[1024];
+            int n = 0;
+            while (fgets(line, sizeof line, bf)) {
+                char *s = line, *e = line + strlen(line);
+                while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+                while (*s == ' ' || *s == '\t') s++;
+                if (!*s || *s == '#') continue;
+                char *eq = strchr(s, '=');
+                if (!eq) continue;
+                *eq = 0;
+                char *k = s, *ke = eq;
+                while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = 0;
+                char *v = eq + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                if (strncmp(k, "LARECOMP_", 9)) continue;
+                if (setenv(k, v, 1) == 0) { n++; LOG("[ps4] bench.cfg: %s=%s\n", k, v); }
+            }
+            fclose(bf);
+            if (!n) LOG("[ps4] bench.cfg: no LARECOMP_* entries\n");
+        }
+    }
 #ifdef RETRI_PS4_RENDER_PROFILE
     if (setenv("LARECOMP_VK_PROF", "1", 1) == 0) LOG("[ps4] detailed Vulkan profiling enabled\n");
     else LOG("[ps4] could not enable detailed Vulkan profiling\n");

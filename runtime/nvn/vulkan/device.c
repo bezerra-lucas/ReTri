@@ -1246,7 +1246,7 @@ static bool recreate_surface(void) {
 #endif
 
 static void recreate_swapchain(void) {
-    rec_drain();  // (every queued present and submission made: the queue is idle for the wait)
+    rec_wait_idle();  // (every queued present and submission made: the queue is idle for the wait)
 #ifdef __ORBIS__
     rq_watch("vkDeviceWaitIdle (swapchain recreation)", 0);
 #endif
@@ -2119,6 +2119,30 @@ static void present_hooks(void) {
     static long debug_n = -1;
     if (debug_n < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAMES"); debug_n = e && atol(e) > 1 ? atol(e) : 1; }
     g_debug_frame = debug_at && total_frames >= (uint64_t)debug_at && total_frames < (uint64_t)debug_at + (uint64_t)debug_n;
+    // Unattended benchmark: LARECOMP_EXIT_AFTER_LEVEL=<level>:<skip frames>:<measured frames> ends the run after
+    // that many presented frames with the game in play in a level whose name contains <level>.
+    static long bench_on = -1, bench_count, bench_skip, bench_frames;
+    static char bench_level[64];
+    if (bench_on < 0) {
+        const char *e = getenv("LARECOMP_EXIT_AFTER_LEVEL");
+        bench_on = 0;
+        if (e && sscanf(e, "%63[^:]:%ld:%ld", bench_level, &bench_skip, &bench_frames) == 3 && bench_frames > 0 && bench_skip >= 0)
+            bench_on = 1;
+        else if (e) LOG("[bench] bad LARECOMP_EXIT_AFTER_LEVEL=%s\n", e);
+    }
+    if (bench_on) {
+        extern int warp_other_in_play(void);
+        extern const char *warp_other_current_level(void);
+        if (warp_other_in_play() && strstr(warp_other_current_level(), bench_level)) {
+            bench_count++;
+            if (bench_count == bench_skip + 1) LOG("[bench] level %s: measuring %ld frames\n", bench_level, bench_frames);
+            if (bench_count >= bench_skip + bench_frames) {
+                LOG("[bench] level %s: done (%ld frames), exiting\n", bench_level, bench_frames);
+                fflush(stderr);
+                exit_after_shot();
+            }
+        }
+    }
 }
 
 void backend_present(NvnTexture *t) {

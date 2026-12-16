@@ -65,7 +65,7 @@ static _Atomic uint64_t tail;  // (R) recorded end
 static uint64_t wpos, published;  // (T) written end, the end last published
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv_work = PTHREAD_COND_INITIALIZER, cv_done = PTHREAD_COND_INITIALIZER;
-static _Atomic int asleep;
+static _Atomic int asleep, in_packet;
 static _Atomic uint64_t submitted, presents_done;
 static _Atomic bool quitting;  // (rec_quit) packets are dropped instead of run
 static _Atomic int present_recreate;
@@ -161,8 +161,8 @@ static inline void *after(const void *args, size_t args_size) { return (uint8_t 
 // ---- the thread
 static void *run(void *arg) {
     (void)arg;
-    plat_thread_perf_core(PLAT_PERF_RENDER);  // (Windows hybrid CPUs: the performance cores, as the render thread)
-    rq_watch(NULL, 0);                        // (the hang dump knows this thread)
+    plat_thread_perf_core(PLAT_PERF_RECORDER);  // (its own PS4 core; Windows hybrid CPUs: performance cores)
+    rq_watch(NULL, 0);                          // (the hang dump knows this thread)
     uint64_t t = 0;
     for (;;) {
         uint64_t h = atomic_load_explicit(&head, memory_order_acquire);
@@ -177,10 +177,14 @@ static void *run(void *arg) {
         uint64_t t0 = prof ? NOW() : 0;
         while (t != h) {
             const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
-            if (p->fn && !atomic_load_explicit(&quitting, memory_order_relaxed)) p->fn(p + 1);  // (rec_quit: dropped)
+            if (p->fn && !atomic_load_explicit(&quitting, memory_order_relaxed)) {
+                atomic_store_explicit(&in_packet, 1, memory_order_release);
+                p->fn(p + 1);  // (rec_quit: dropped instead)
+            }
             t += p->size;
             atomic_store_explicit(&tail, t, memory_order_release);
         }
+        atomic_store_explicit(&in_packet, 0, memory_order_release);
         if (prof) ADD(r_busy_ns, NOW() - t0);
         pthread_mutex_lock(&mu);  // caught up: drains and waiters
         pthread_cond_broadcast(&cv_done);
@@ -264,6 +268,23 @@ void rec_wait_presents(uint64_t n) {
     ADD(a_present_waits, 1);
     ADD(a_present_wait_ns, dt);
     slow_wait("the last present", dt);
+}
+
+void rec_wait_idle(void) {
+    if (on <= 0 || pthread_equal(pthread_self(), rec_thread)) return;
+    publish();
+    uint64_t upto = wpos;
+    if (atomic_load_explicit(&tail, memory_order_acquire) >= upto &&
+        atomic_load_explicit(&in_packet, memory_order_acquire) == 0) return;
+    uint64_t t0 = NOW();
+    rq_watch("the recorder (idle)", upto);
+    pthread_mutex_lock(&mu);
+    while (atomic_load_explicit(&tail, memory_order_acquire) < upto ||
+           atomic_load_explicit(&in_packet, memory_order_acquire) != 0)
+        timed_wait(&cv_done, 2000000);
+    pthread_mutex_unlock(&mu);
+    rq_watch(NULL, 0);
+    slow_wait("the recorder idle", NOW() - t0);
 }
 
 static void drain_to(uint64_t upto, uint64_t *n, uint64_t *ns) {
@@ -669,6 +690,15 @@ bool rec_present_recreate(void) { return atomic_exchange_explicit(&present_recre
 CMD_ARGS(CmdDispatch, uint32_t x, y, z;)
 static void CmdDispatch_run(const void *p) { const CmdDispatchArgs *a = p; vkCmdDispatch(a->cb, a->x, a->y, a->z); }
 void rec_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) { CMD_QUEUE(CmdDispatch, cb, x, y, z); }
+
+CMD_ARGS(CmdFillBuffer, VkBuffer dstBuffer; VkDeviceSize dstOffset, size; uint32_t data;)
+static void CmdFillBuffer_run(const void *p) {
+    const CmdFillBufferArgs *a = p;
+    vkCmdFillBuffer(a->cb, a->dstBuffer, a->dstOffset, a->size, a->data);
+}
+void rec_CmdFillBuffer(VkCommandBuffer cb, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize size, uint32_t data) {
+    CMD_QUEUE(CmdFillBuffer, cb, dstBuffer, dstOffset, size, data);
+}
 
 CMD_ARGS(CmdBindIndexBuffer, VkBuffer buf; VkDeviceSize off; VkIndexType type;)
 static void CmdBindIndexBuffer_run(const void *p) { const CmdBindIndexBufferArgs *a = p; vkCmdBindIndexBuffer(a->cb, a->buf, a->off, a->type); }
