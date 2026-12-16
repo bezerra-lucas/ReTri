@@ -149,9 +149,14 @@ GuestFn dispatch_lookup(uint64_t addr) {
 }
 
 // Small direct-mapped cache in front of the binary search
+#ifdef __ORBIS__
+// 1024 entries (16 KiB) fit in half of Jaguar's 32 KiB L1d.
+#define DCACHE 1024
+#else
 #define DCACHE 4096
+#endif
 static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
-// (98% of the functions start 16-byte aligned, so pc >> 2 alone reached 2261 of the 4096 slots; the Android port's slot)
+// (98% of the functions start 16-byte aligned, so pc >> 2 alone reached 2261 of the slots; the Android port's slot)
 static inline unsigned dcache_slot(uint64_t pc) { return (unsigned)((pc >> 4) ^ (pc >> 14)) & (DCACHE - 1); }
 
 __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {

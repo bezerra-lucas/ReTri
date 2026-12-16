@@ -29,7 +29,11 @@ for lib in avformat avcodec swscale swresample avutil; do
     fi
 done
 
-EXTRA_CMAKE=()
+EXTRA_CMAKE=(
+    "-DRETRI_PS4_GUEST_O2=${RETRI_PS4_GUEST_O2:-OFF}"
+    "-DRETRI_PS4_FNPROF=${RETRI_PS4_FNPROF:-OFF}"
+    "-DRETRI_PS4_RENDER_PROFILE=${RETRI_PS4_RENDER_PROFILE:-OFF}"
+)
 [ -n "${RETRI_GEN_DIR:-}" ] && EXTRA_CMAKE+=("-DGEN_DIR=$RETRI_GEN_DIR")
 ps4_cmake -S "$HERE" -B "$B" -G Ninja -DRETRI_PS4_VERSION="$VERSION" "${PGO_ARGS[@]}" "${EXTRA_CMAKE[@]}" > "$PSB/logs/retri-ps4-configure.log" \
     || { tail -40 "$PSB/logs/retri-ps4-configure.log"; exit 1; }

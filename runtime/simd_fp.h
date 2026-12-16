@@ -149,7 +149,16 @@ SN T FN(slow)(Cpu *c, int op, T a, T b, T d) {
 SI T FN(op)(Cpu *c, int op, T a, T b, T d) {
     if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) return FN(slow)(c, op, a, b, d);
     if (FMINMAX(op)) return FN(minmax)(c, op, a, b);
+#if defined(__ORBIS__) && NB == 32
+    extern float ps4_fma_f32(float a, float b, float c);
+    T r;
+    if (op == FOP_MADD) r = ps4_fma_f32(b, d, a);
+    else if (op == FOP_RECPS) r = ps4_fma_f32(a, b, K(2));
+    else if (op == FOP_RSQRTS) r = ps4_fma_f32(a, b, K(3)) * K(0.5);
+    else r = FCALC(op, a, b, d, K);
+#else
     T r = FCALC(op, a, b, d, K);
+#endif
     if (__builtin_expect(FBAD(op, r), 0)) r = FN(fix)(c, op, a, b, d);
     return r;
 }
@@ -178,6 +187,8 @@ SI VT FN(vop)(Cpu *c, int op, VT a, VT b, VT d) {
 #if defined(__ORBIS__) && NB == 32
     extern vf32 ps4_fma_f32x4(vf32 b, vf32 d, vf32 a);
     if (op == FOP_MADD) r = ps4_fma_f32x4(b, d, a);
+    else if (op == FOP_RECPS) r = ps4_fma_f32x4(a, b, VK(2));
+    else if (op == FOP_RSQRTS) r = ps4_fma_f32x4(a, b, VK(3)) * VK(0.5);
     else
 #endif
         r = FCALC(op, a, b, d, VK);
