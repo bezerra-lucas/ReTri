@@ -554,11 +554,13 @@ int plat_thread_realtime_check(uint64_t period_ns) { (void)period_ns; return -1;
 int plat_cpu_count(void) { return 6; }  // PS4 apps get 6 Jaguar cores (cores 0-5; 6-7 reserved for OS)
 
 void plat_thread_guest(int prio) {
-    // Map Switch priority (0..63, lower = more urgent) -> PS4 range (450..720)
+    // Map Switch priority (0..63, lower = more urgent) -> PS4 range (450..720).
+    // Use Orbis SCE_KERNEL_SCHED_RR (3, ~4 ms turns) so guest threads sharing CORE_GUEST
+    // can never livelock on bare ARM64 LDXR/STXR spinlocks (Orbis default FIFO never preempts equal-prio spinners).
     int p = 450 + (prio < 0 ? 0 : prio > 63 ? 63 : prio) * 4;
     if (p > 720) p = 720;
-    struct sched_param sp = {.sched_priority = p};
-    pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+    ps4_kit_set_thread_priority(p);
+    ps4_kit_set_thread_policy(3);
 }
 
 uint64_t plat_thread_cpu_ns(void) {
@@ -596,14 +598,15 @@ void plat_dmem_aliasing(void) {
     g_dmem_aliasing = r ? -1 : 1;
 }
 
-// Separate the frame thread and Vulkan recorder from the guest's background work.
+// Separate the frame thread, render thread and Vulkan recorder from the guest's 3 worker threads.
+// Switch has 3 app cores and EoW runs 3 parallel high-priority draw-recording threads that synchronize via
+// bare LDXR/STXR spinlocks; CORE_GUEST must keep 3 full cores (0x07) so all 3 workers run concurrently.
 extern void *retri_sce_pthread_self(void) __asm__("scePthreadSelf");
 extern int retri_sce_pthread_setaffinity(void *thread, uint64_t mask) __asm__("scePthreadSetaffinity");
-#define CORE_GUEST    0x03u  // Cores 0-1 (Cluster 0)
-#define CORE_RENDER   0x04u  // Core 2 (Cluster 0: shares L2 with Recorder)
-#define CORE_RECORDER 0x08u  // Core 3 (Cluster 0: shares L2 with Render)
-#define CORE_GAME     0x10u  // Core 4 (Cluster 1: exclusive 2 MiB L2 for game CPU)
-#define CORE_VSYNC    0x20u  // Core 5 (Cluster 1: sleeps 99.9% in vblank)
+#define CORE_GUEST    0x07u  // Cores 0-2 (3 cores for Switch's 3 app worker threads)
+#define CORE_RECORDER 0x08u  // Core 3 (Cluster 0: dedicated Vulkan command recorder)
+#define CORE_GAME     0x10u  // Core 4 (Cluster 1: dedicated main game thread)
+#define CORE_RENDER   0x20u  // Core 5 (Cluster 1: dedicated render thread + sleeping VSync)
 
 static bool ps4_affinity_enabled(void) {
     const char *value = getenv("LARECOMP_PCORE");
@@ -622,10 +625,11 @@ static void ps4_set_affinity(uint64_t mask) {
 void plat_thread_perf_core(int role) {
     if (!ps4_affinity_enabled()) return;
     if (role < 0 || role >= 4) return;
-    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_VSYNC, CORE_RECORDER};
+    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_RENDER, CORE_RECORDER};
     static const int priorities[] = {340, 340, 310, 340};
     ps4_set_affinity(masks[role]);
     ps4_kit_set_thread_priority(priorities[role]);
+    ps4_kit_set_thread_policy(1);  // SCE_KERNEL_SCHED_FIFO on dedicated single-core perf threads
 }
 
 void plat_thread_default_core(void) {
