@@ -44,6 +44,7 @@ static void gc_scan_pointers(const uint32_t *w, uint64_t bytes);
 static bool gc_lazy;
 static int gc_imported;
 static uint64_t gc_imported_bytes, stat_gc_misses;
+static uint32_t gc_gen;  // (bumped when a heap chunk is imported; read by cbuf_gmem_scan's memo)
 static uint64_t gmem_heap_size(void);
 static void gc_frame(void);
 static uint64_t stat_upload_bytes;
@@ -5011,7 +5012,7 @@ static uint32_t *gc_miss;    // GMiss, host-visible: per chunk, accesses that fo
 static VkDescriptorSetLayout gc_layout;
 static VkDescriptorSet gc_set;
 static uint64_t gc_set_seq;
-static uint32_t gc_gen, gc_set_gen;  // (gen: bumped when a chunk is imported; the set is rebuilt per submission and gen)
+static uint32_t gc_set_gen;  // (the set is rebuilt per submission and gc_gen)
 static int gc_scanned;                // chunks imported for a pointer found in a uniform buffer
 static uint8_t gc_remembered[GC_MAX]; // chunks shaders reached without a bind (a miss, a pointer): imported again after a reboot
                                       // and, through cache/gmem_chunks.txt, at the next start (a machine misses a chunk once)
