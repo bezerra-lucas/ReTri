@@ -143,6 +143,9 @@ typedef struct TexBackend {
     uint32_t pending_uv_off;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
+#ifdef __ORBIS__
+    uint8_t astc_shift;  // power-of-two downscale (0..3) for giant CPU-decoded ASTC textures (>2048 px)
+#endif
     uint8_t cpu_bc;      // a BC format the driver doesn't list: decoded on upload (runtime/nvn/bc.h kind)
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
@@ -184,6 +187,7 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_defer_buffer(VkBuffer b, VkDeviceMemory m);  // raw memory (an import); destroyed once the pending submission is done
+void vk_collect_dead(void);  // immediately destroy deferred resources whose submissions finished
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
 

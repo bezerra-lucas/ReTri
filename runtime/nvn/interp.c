@@ -636,14 +636,19 @@ int interp_gpu_allowed(int mids, double interval_ms) {
         if (m60 < 1) m60 = 1;  // (a 30 fps game on a 60 Hz display keeps its single mid: never clamped to 0)
         if (mids > m60) mids = m60;
     }
-    // the game's frames, timed here (both backends call this once a game frame): late is over 1.5 of its own interval
-    static uint64_t last;
+    // the game's frames, timed here (both backends call this once a blended game frame): late is over 1.5 of its own interval.
+    // Intervening cut/unblended frames skip ip_mids(), so normalize gap by elapsed present frames instead of counting
+    // 3 skipped 33 ms frames as a >100 ms stall ("5 late frames in 1").
+    static uint64_t last, last_frame;
     uint64_t now = plat_now_ns();
     double gap = last ? (now - last) / 1e6 : 0;
+    uint64_t df = (last_frame && g_interp_present_frame > last_frame) ? (g_interp_present_frame - last_frame) : 1;
     last = now;
+    last_frame = g_interp_present_frame;
+    double fgap = df > 1 ? gap / (double)df : gap;
     extern bool pace_is_slow(void);
     bool slow = pace_is_slow();  // (the game held in its 30 fps mode)
-    int late = gap > 100.0 ? TRY_LATE + 1 : gap > (slow ? 50.0 : 25.0);
+    int late = (df == 1 && gap > 100.0) ? TRY_LATE + 1 : fgap > (slow ? 50.0 : 25.0);
     enum { EST, TRYING, KEPT };
     static int state = EST, n, nlate, wait, wait_for = 60, made, cap, on;
     static bool slow_at_start;
@@ -714,7 +719,7 @@ int interp_gpu_allowed(int mids, double interval_ms) {
     double game = pace_gpu_frame_ms(), img = interp_image_gpu_ms();
     double D = fmin(fmax(interval_ms, 16.667), 50);
     if (game < 0 || img <= 0) return mids;
-    double frac = on ? 0.92 : 0.85;
+    double frac = slow ? (on ? 0.95 : 0.90) : (on ? 0.92 : 0.85);
     double left = frac * D - game - pres;
     int allowed = left > 0 ? (int)(left / img) : 0;
     if (rcpu >= 0 && img_cpu_ms > 0) {  // (the render thread's)
@@ -837,6 +842,18 @@ bool interp_frame_end(bool log_next) {
             if (!memcmp(a, b, cc->used)) { cc->maxd = 0; continue; }
             changed++;
             uint32_t nf = cc->used / 4;
+            // Look up the same buffer two frames back first so frame-parity toggling elements (a2[q] == b[q]) are not
+            // misclassified as jumps/camera cuts (interp_prepare already skips toggling elements).
+            {
+                int32_t y = p->pair;
+                if (y >= 0 && (uint32_t)y < prev2->ndraws && i < prev2->draws[y].ncb) {
+                    CbRec *p2 = &prev2->cbs[prev2->draws[y].first_cb + i];
+                    if (p2->stage == cc->stage && p2->slot == cc->slot && p2->size == cc->size) cc->prev2_off = p2->off;
+                }
+            }
+            static int toggles_cut = -1;
+            if (toggles_cut < 0) { const char *e = getenv("LARECOMP_INTERP_TOGGLE"); toggles_cut = !e || atoi(e); }
+            const float *a2 = (toggles_cut && cc->prev2_off >= 0) ? (const float *)(prev2->bytes + cc->prev2_off) : NULL;
             // A jump: an element moved further than the jump distance in one frame - and much further than the buffer
             // moved the frame before. Steady fast motion (a dungeon's room-to-room scroll: its camera moves far each
             // frame, every frame) blends; deciding it per frame by distance alone made such a scroll alternate
@@ -846,6 +863,7 @@ bool interp_frame_end(bool log_next) {
             bool far = false;
             for (; q < nf; q++) {
                 if (!blendable(a[q], b[q])) continue;
+                if (a2 && a2[q] == b[q] && a[q] != b[q]) continue;
                 float d = fabsf(b[q] - a[q]);
                 if (d > maxd) maxd = d;
                 if (!far && d > cut + 0.05f * fmaxf(fabsf(a[q]), fabsf(b[q]))) far = true, jq = q + 1;
@@ -875,13 +893,6 @@ bool interp_frame_end(bool log_next) {
                 cuts++;
             }
             cc->prev_off = pc->off;
-            {   // the same buffer two frames back, through the partner's own partner (the toggle rule, interp_prepare)
-                int32_t y = p->pair;
-                if (y >= 0 && (uint32_t)y < prev2->ndraws && i < prev2->draws[y].ncb) {
-                    CbRec *p2 = &prev2->cbs[prev2->draws[y].first_cb + i];
-                    if (p2->stage == cc->stage && p2->slot == cc->slot && p2->size == cc->size) cc->prev2_off = p2->off;
-                }
-            }
         }
     }
     {   // One decision per light (Dusklight: the light's view and projection are recorded once and every reader -
@@ -918,8 +929,13 @@ bool interp_frame_end(bool log_next) {
                 for (int k = 0; k < nl; k++) if (lcls[k].slot == cc->slot && lcls[k].size == cc->size) { lcls[k].snap |= cc->snap; break; }
             }
         }
+        int cam_snap_draws = 0;
+        uint8_t cam_stage = 0, cam_slot = 0;
+        uint32_t cam_size = 0;
+        float cam_maxd = 0;
         for (uint32_t j = 0; j < cur->ndraws; j++) {
             DrawRec *d = &cur->draws[j];
+            bool draw_cam_snap = false;
             for (uint32_t i = 0; i < d->ncb; i++) {
                 CbRec *cc = &cur->cbs[d->first_cb + i];
                 if (cc->stage > 1 || cc->slot > 1 || cc->prev_off < 0) continue;
@@ -927,10 +943,22 @@ bool interp_frame_end(bool log_next) {
                 bool light = d->depth_only || cc->stage == 1;
                 if (light) { for (; k < nl; k++) if (lcls[k].slot == cc->slot && lcls[k].size == cc->size) break; light = k < nl; }
                 if (light) { if (lcls[k].snap && !cc->snap) cc->snap = 1, s_class_snaps++; }
-                else if (cc->snap) camera_jump = true;
+                else if (cc->snap && (!game_other() || (cc->stage == 0 && !d->depth_only))) {
+                    draw_cam_snap = true;
+                    if (cc->maxd > cam_maxd) cam_maxd = cc->maxd, cam_stage = cc->stage, cam_slot = cc->slot, cam_size = cc->size;
+                }
             }
+            if (draw_cam_snap) cam_snap_draws++;
         }
-        if (camera_jump) { log_cut(6, NULL); return false; }
+        int cam_min = game_other() ? 4 : 1;
+        if (cam_snap_draws >= cam_min) {
+            static int cj_log;
+            if (cj_log++ < 15)
+                LOG("[interp] camera jump: %d/%u draws (stage %u slot %u size %u maxd %.2f)\n",
+                    cam_snap_draws, cur->ndraws, cam_stage, cam_slot, cam_size, cam_maxd);
+            log_cut(6, NULL);
+            return false;
+        }
     }
     {   // One decision per buffer. Draws that read the same uniforms take the same partner and rules:
         // - an object's own blocks (the vertex stage's slots 2 and up) by address: the same memory with the same
@@ -1045,6 +1073,8 @@ static bool rot_split(const float *m, float loose, float R[3][3], float S[3][3])
                 for (int j = 0; j < 3; j++) R[i][j] = (float)(X[i][j] / n[j]), S[i][j] = i == j ? (float)n[j] : 0;
             return true;
         }
+        // Early reject non-rotation 3x3 blocks before the 30-iteration Higham polar decomposition loop
+        if (o > (loose < 0.1f ? 0.08 : 0.75)) return false;
     }
     for (int it = 0; it < 30; it++) {
         double c[3][3], det = X[0][0] * (X[1][1] * X[2][2] - X[1][2] * X[2][1]) - X[0][1] * (X[1][0] * X[2][2] - X[1][2] * X[2][0]) + X[0][2] * (X[1][0] * X[2][1] - X[1][1] * X[2][0]);

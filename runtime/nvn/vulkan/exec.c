@@ -880,7 +880,13 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 // submission that allocated from it has completed. Without resizable BAR the device-local host-visible memory is a
 // small window (256 MB on a GTX 1060): once it's full, later chunks go to system memory (issue #45: it stopped the
 // game with "out of device memory").
+#ifdef __ORBIS__
+// 32 MiB chunks on PS4's 4.5 GB unified memory: halves ring footprint (2 chunks = 64 MiB instead of 128 MiB)
+// and avoids large contiguous direct-memory failures when VRAM is fragmented.
+#define CHUNK_SIZE (32ull << 20)
+#else
 #define CHUNK_SIZE (64ull << 20)
+#endif
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; } Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
@@ -973,9 +979,15 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (pick < 0) {  // no memory for another chunk (a GTX 1060 with 6 GB: issue #45): wait for the work already submitted,
         // which frees the chunks only it used, and take one of those (the recording in progress keeps its own)
         vk_wait_seq(submit_seq);
+        vk_collect_dead();
         done = vk_completed_seq();
         for (int i = 0; i < nchunks; i++)
             if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+        // Last-resort smaller chunk if we only need a few MiB and full CHUNK_SIZE failed to allocate
+        if (pick < 0 && size < CHUNK_SIZE) {
+            uint64_t fallback = size > (8ull << 20) ? size : (8ull << 20);
+            pick = new_chunk(fallback);
+        }
         if (pick < 0) FATAL("the graphics card ran out of memory for uploads (%llu MB needed, %d chunks in use)\n",
                             (unsigned long long)(size >> 20), nchunks);
         static int nlog;
@@ -1814,7 +1826,7 @@ static void begin_pass(void) {
             // opening's bloom passes at 720p (render scale 0.667) with 8-pass chunks, and every submission there ends in
             // a flush and an idle gap: the house at 720p, GPU frame 19.5 -> 17.0 ms (Retroid Pocket 5).
 #ifdef __ORBIS__
-            chunk = e ? atoi(e) : rq_on() && g_vk.props.vendorID != 0x5143 ? (gc_lazy ? 20 : 8) : 0;
+            chunk = e ? atoi(e) : rq_on() && g_vk.props.vendorID != 0x5143 ? (gc_lazy ? 10 : 8) : 0;
 #else
             chunk = e ? atoi(e) : rq_on() && g_vk.props.vendorID != 0x5143 ? 8 : 0;
 #endif
@@ -1825,7 +1837,8 @@ static void begin_pass(void) {
             if (!logged) { logged = true; LOG("[vk] submission chunks off: the guest heap is one userptr import (AMD)\n"); }
             c = 0;
         }
-        if (c > 0 && ++passes_in_sub >= c) {
+        bool ring_full = active >= 0 && chunks[active].used > (CHUNK_SIZE * 3 / 4);
+        if ((c > 0 && ++passes_in_sub >= c) || ring_full) {
             uint64_t was = vk_pending_seq();
             renderer_submit();
             gwc_carry(was);  // (the draw opening this pass binds the copies it was checked against)
@@ -10478,7 +10491,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
     vk_frame_suspend();
     if (fxaa) {  // (the PS4's default) FXAA console: one pass, no LUT or stencil image, the image's own size
         float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
+        float m[8] = {1.0f / w, 1.0f / h, 0, 0, w, h};  // (a.xy = texel size, b.xy = image size: matches fxaa.frag)
         TexBackend *out = post_image(2, b->width, b->height);
         post_area_w = cw + 64, post_area_h = ch + 64;  // (Dynamic: the contents' part, as SMAA's)
         VkImageView fi[3] = {v};

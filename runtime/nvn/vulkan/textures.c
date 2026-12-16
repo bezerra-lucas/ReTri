@@ -429,6 +429,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkFormat vf = mf.vf;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
+#ifdef __ORBIS__
+    b->astc_shift = 0;
+#endif
     b->cpu_bc = BC_NONE;
     static int cpu_bc = -1;  // LARECOMP_VK_CPU_BC=1: BC formats decoded on the CPU although the driver lists them (tests)
     if (cpu_bc < 0) { const char *e = getenv("LARECOMP_VK_CPU_BC"); cpu_bc = e && atoi(e); }
@@ -440,6 +443,27 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             b->astc_bh = fi->bh;
             b->astc_srgb = t->format >= 0x87;
             vf = b->astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+#ifdef __ORBIS__
+            // PS4 has no hardware ASTC: giant ASTC textures (e.g. EoW's 7200x5184 world map = 142.4 MiB each
+            // uncompressed, loaded in multiple layers = 450+ MiB) exhaust PS4's 4.5 GB unified memory. Cap
+            // CPU-decoded 2D ASTC images to 2048 px max dimension via clean power-of-two downsampling.
+            if (type == VK_IMAGE_TYPE_2D && samples == 1 && !b->scalable) {
+                uint32_t orig_w = tw, orig_h = th;
+                while ((tw > 2048 || th > 2048) && tw > 1 && th > 1 && b->astc_shift < 3) {
+                    tw = (tw + 1) >> 1;
+                    th = (th + 1) >> 1;
+                    b->astc_shift++;
+                }
+                if (b->astc_shift) {
+                    uint32_t m = 1, sz = tw > th ? tw : th;
+                    while (sz > 1) { sz >>= 1; m++; }
+                    levels = t->levels > b->astc_shift ? t->levels - b->astc_shift : 1;
+                    if (levels > m) levels = m;
+                    LOG("[vk] PS4 ASTC cap: %ux%u -> %ux%u (shift %u, fmt %#x, mips %u -> %u)\n",
+                        orig_w, orig_h, tw, th, b->astc_shift, t->format, t->levels, levels);
+                }
+            }
+#endif
         } else if ((b->cpu_bc = bc_kind(vf)) != BC_NONE && fi && fi->bw == 4 && fi->bh == 4 && fi->bpb == bc_block_bytes(b->cpu_bc)) {
             // (Xclipse 940, driver 25.3.3: no BC4 / BC5 - the button glyphs and menu frames were never filled - nor BC7:
             // house walls drew their raw blocks, #693)
@@ -489,6 +513,14 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+#ifdef __ORBIS__
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        uint64_t pseq = vk_pending_seq();
+        if (pseq > 1) vk_wait_seq(pseq - 1);
+        vk_collect_dead();
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    }
+#endif
     if (r != VK_SUCCESS) {
         // (the Vulkan side too: a driver can refuse a format / usage / tiling combination with "out of device memory",
         // issue #45 - a GTX 1060 failing a 1920x1080 image with plenty of memory free)
@@ -715,6 +747,70 @@ static void upload_decoded_stripes(TexBackend *b, const FormatInfo *fi, LevelLay
         if (y < height) vk_submit_uploads_now();
     }
 }
+
+static uint32_t u32_gcd(uint32_t a, uint32_t b) {
+    while (b) { uint32_t t = a % b; a = b; b = t; }
+    return a ? a : 1;
+}
+
+// Decode a giant single-mip ASTC texture in small CPU stripes and box-downsample by `scale` (2/4/8) into a
+// bounded staging span so we never allocate >2 MiB of ring memory or >12 MiB of VRAM for 7200x5184 maps.
+static void upload_astc_downsampled(TexBackend *b, const FormatInfo *fi, LevelLayout level, const uint8_t *blocks,
+                                    uint32_t layer, uint32_t mip, uint32_t dst_w, uint32_t dst_h, uint32_t scale) {
+    const uint32_t block_row = fi->bh ? fi->bh : 4;
+    const uint32_t step = (block_row / u32_gcd(block_row, scale)) * scale;  // lcm(bh, scale)
+    const uint64_t src_row_bytes = (uint64_t)level.w * 4;
+    uint32_t steps = (uint32_t)((4u << 20) / (src_row_bytes * step));
+    if (steps < 1) steps = 1;
+    uint32_t src_stripe_h = steps * step;
+    if (src_stripe_h > level.h) src_stripe_h = ((level.h + block_row - 1) / block_row) * block_row;
+    uint8_t *rgba = malloc(src_row_bytes * src_stripe_h);
+    if (!rgba) FATAL("OOM decoding ASTC stripe (%ux%u)\n", level.w, src_stripe_h);
+    uint32_t dst_stripe_h = (src_stripe_h + scale - 1) / scale;
+    if (dst_stripe_h > dst_h) dst_stripe_h = dst_h;
+    VkSpan scratch = vk_transient((uint64_t)dst_w * dst_stripe_h * 4, 16);
+    for (uint32_t y0 = 0; y0 < level.h; ) {
+        uint32_t src_rows = level.h - y0 < src_stripe_h ? level.h - y0 : src_stripe_h;
+        uint32_t dy0 = y0 / scale;
+        uint32_t dy_end = (y0 + src_rows + scale - 1) / scale;
+        if (dy_end > dst_h) dy_end = dst_h;
+        uint32_t dst_rows = dy_end > dy0 ? dy_end - dy0 : 0;
+        if (dst_rows > dst_stripe_h) dst_rows = dst_stripe_h;
+        if (!dst_rows) break;
+        const uint8_t *stripe = blocks + (uint64_t)(y0 / block_row) * level.wb * fi->bpb;
+        astc_decode_ldr(stripe, level.w, src_rows, b->astc_bw, b->astc_bh, b->astc_srgb, rgba);
+        uint8_t *out = scratch.ptr;
+        for (uint32_t dy = 0; dy < dst_rows; dy++) {
+            uint32_t sy0 = dy * scale, sy1 = sy0 + scale;
+            if (sy1 > src_rows) sy1 = src_rows;
+            uint32_t ny = sy1 - sy0;
+            uint8_t *drow = out + (uint64_t)dy * dst_w * 4;
+            for (uint32_t dx = 0; dx < dst_w; dx++) {
+                uint32_t sx0 = dx * scale, sx1 = sx0 + scale;
+                if (sx1 > level.w) sx1 = level.w;
+                uint32_t cnt = ny * (sx1 - sx0), half = cnt >> 1;
+                uint32_t r = half, g = half, bl = half, a = half;
+                for (uint32_t sy = sy0; sy < sy1; sy++) {
+                    const uint8_t *p = rgba + ((uint64_t)sy * level.w + sx0) * 4;
+                    for (uint32_t sx = sx0; sx < sx1; sx++, p += 4) {
+                        r += p[0]; g += p[1]; bl += p[2]; a += p[3];
+                    }
+                }
+                drow[dx * 4 + 0] = (uint8_t)(r / cnt);
+                drow[dx * 4 + 1] = (uint8_t)(g / cnt);
+                drow[dx * 4 + 2] = (uint8_t)(bl / cnt);
+                drow[dx * 4 + 3] = (uint8_t)(a / cnt);
+            }
+        }
+        VkBufferImageCopy region = {.bufferOffset = scratch.off, .bufferRowLength = dst_w,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
+                                    .imageOffset = {0, (int32_t)dy0, 0}, .imageExtent = {dst_w, dst_rows, 1}};
+        rec_CmdCopyBufferToImage(vk_upload_cmd(), scratch.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        y0 += src_rows;
+        if (y0 < level.h && dy0 + dst_rows < dst_h) vk_submit_uploads_now();
+    }
+    free(rgba);
+}
 #endif
 
 uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn, prof_tex_watch_skips;
@@ -797,9 +893,21 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     uint64_t layer_size = tegra_layer_size(&t->layout);
     bool linear = (t->flags & 0x10) != 0;
     uint32_t levels = t->layout.levels < b->levels ? t->layout.levels : b->levels;
+#ifdef __ORBIS__
+    bool astc_skip_mips = b->astc_bw && b->astc_shift && t->layout.levels > b->astc_shift;
+    if (astc_skip_mips) {
+        uint32_t avail = t->layout.levels - b->astc_shift;
+        levels = avail < b->levels ? avail : b->levels;
+    }
+#endif
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = 0; lv < levels; lv++) {
+#ifdef __ORBIS__
+            uint32_t src_lv = astc_skip_mips ? lv + b->astc_shift : lv;
+            LevelLayout l = tegra_level(&t->layout, src_lv);
+#else
             LevelLayout l = tegra_level(&t->layout, lv);
+#endif
             if (b->astc_bw || b->cpu_bc) {  // blocks -> linear block rows -> RGBA8 (BC6H: RGBA16F) texels
                 const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
                 uint32_t bpb = fi->bpb, brow = l.wb * bpb;
@@ -810,6 +918,13 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 const uint32_t texel_bytes = b->cpu_bc ? bc_texel_bytes(b->cpu_bc) : 4;
                 const uint64_t decoded_bytes = (uint64_t)l.w * l.h * texel_bytes;
 #ifdef __ORBIS__
+                if (b->astc_bw && b->astc_shift && !astc_skip_mips) {
+                    const uint32_t dw = level_w(b, lv), dh = level_h(b, lv);
+                    vk_dl_note_upload((void *)b->image, dw, dh, lv);
+                    upload_astc_downsampled(b, fi, l, blocks, layer, lv, dw, dh, 1u << b->astc_shift);
+                    free(blocks);
+                    continue;
+                }
                 if (decoded_bytes > PS4_DECODED_STRIPE_BYTES) {
                     const uint32_t w = l.w < level_w(b, lv) ? l.w : level_w(b, lv);
                     const uint32_t h = l.h < level_h(b, lv) ? l.h : level_h(b, lv);
@@ -829,7 +944,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
                                         .imageExtent = {l.w < level_w(b, lv) ? l.w : level_w(b, lv), l.h < level_h(b, lv) ? l.h : level_h(b, lv), 1}};
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
-                rec_CmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+                rec_CmdCopyBufferToImage(vk_upload_cmd(), s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
                 continue;
             }
             uint32_t row = l.wb * fi->bpb;
