@@ -57,10 +57,15 @@ uint64_t plat_place_guest(uint64_t size);
 // file reads); a no-op where the whole window is backed from the start.
 void plat_commit(uint64_t addr, uint64_t size);
 #ifdef __ORBIS__
+#define PLAT_PS4_VERTEX_HEAP_GROUP (64ull << 20)
+#define PLAT_PS4_EXT_CHUNK         (16ull << 20)
 bool plat_guest_committed(uint64_t addr, uint64_t size);
+// Whether the aligned 16 MiB chunk or 64 MiB group in the extended direct region
+// [HEAP_BASE + HEAP_MAX, GUEST_STACK_BASE) is backed by one direct-memory mapping.
+bool plat_ps4_ext_chunk_direct(uint64_t offset);
+bool plat_ps4_ext_group_direct(uint64_t offset);
 #endif
 #if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
-#define PLAT_PS4_VERTEX_HEAP_GROUP (64ull << 20)
 // Whether the aligned group at this guest heap offset has one direct-memory mapping.
 bool plat_ps4_vertex_heap_grouped(uint64_t offset);
 #endif

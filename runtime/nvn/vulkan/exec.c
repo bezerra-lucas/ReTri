@@ -67,9 +67,11 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
-static int ps4_geo_n;  // (lazy geometry-cache slots allocated: max 96 MiB)
-static uint64_t stat_geo_hits, stat_geo_misses, stat_geo_copied_bytes;
-static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
+static int ps4_geo_n, ps4_geo_span_n;  // (lazy geometry-cache slots allocated: <= 64 MiB windows + 32 MiB spans)
+static int ext_chunks_n, ext_groups_n;  // (PS4 extended region direct imports)
+static uint64_t stat_geo_hits, stat_geo_span_hits, stat_geo_misses, stat_geo_copied_bytes, stat_ext_binds;
+static uint64_t stat_ind_why_args, stat_ind_why_idx, stat_ind_why_vtx, stat_ind_why_other;
+static bool ps4_geo_get(uint64_t addr, uint64_t size, uint32_t align_rem, VkBuffer *buf, VkDeviceSize *off);
 void ps4_geo_flush(void);
 static bool gwp_inplace_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
 static bool ps4_ubo_inplace_on(void);
@@ -90,7 +92,7 @@ static _Atomic int stat_compiles;
 static uint64_t hud_draws, hud_passes, hud_dispatches, hud_compiles;  // (renderer_hud)
 static uint64_t op_counts[CMD_COUNT];
 bool g_debug_frame;
-static char stats_text[2048];
+static char stats_text[4096];
 void vk_collect_dead(void);
 
 // ================================================================== submissions
@@ -1358,14 +1360,23 @@ const char *renderer_stats(void) {
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
     stats_len = strlen(stats_text);
-    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", geo cache: geo_hits %llu, geo_misses %llu, geo_slots %d, geo_copied_mb %.1f",
-             (unsigned long long)stat_geo_hits, (unsigned long long)stat_geo_misses, ps4_geo_n,
-             stat_geo_copied_bytes / 1048576.0);
-    stat_geo_hits = stat_geo_misses = stat_geo_copied_bytes = 0;
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", ext direct: %llu binds (%d chunks, %d groups)",
+             (unsigned long long)stat_ext_binds, ext_chunks_n, ext_groups_n);
+    stat_ext_binds = 0;
     stats_len = strlen(stats_text);
-    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indirect draws: %llu on the GPU, %llu through the flush",
-             (unsigned long long)stat_indirect_gpu, (unsigned long long)stat_indirect_flush);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len,
+             ", geo cache: geo_hits %llu (span %llu), geo_misses %llu, geo_slots %d+%d, geo_copied_mb %.1f",
+             (unsigned long long)stat_geo_hits, (unsigned long long)stat_geo_span_hits, (unsigned long long)stat_geo_misses,
+             ps4_geo_n, ps4_geo_span_n, stat_geo_copied_bytes / 1048576.0);
+    stat_geo_hits = stat_geo_span_hits = stat_geo_misses = stat_geo_copied_bytes = 0;
+    stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len,
+             ", indirect draws: %llu on the GPU, %llu through the flush (a:%llu i:%llu v:%llu o:%llu)",
+             (unsigned long long)stat_indirect_gpu, (unsigned long long)stat_indirect_flush,
+             (unsigned long long)stat_ind_why_args, (unsigned long long)stat_ind_why_idx,
+             (unsigned long long)stat_ind_why_vtx, (unsigned long long)stat_ind_why_other);
     stat_indirect_gpu = stat_indirect_flush = 0;
+    stat_ind_why_args = stat_ind_why_idx = stat_ind_why_vtx = stat_ind_why_other = 0;
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
     size_t group_len = strlen(stats_text);
     snprintf(stats_text + group_len, sizeof stats_text - group_len, ", grouped vertex heap %llu binds, %llu import attempts",
@@ -6354,29 +6365,153 @@ void vc_flush(void) {
 }
 
 #ifdef __ORBIS__
-// ---- PS4 bounded geometry cache (96 x 1 MiB windows, <= 96 MiB payload)
-// EoW allocates its NVN vertex / index pools outside the 2 GiB heap import (e.g. 0x40c...), so guest_direct_ cannot
-// bind them through gc[k] and used to memcpy ~500 MB every 2 s. Each slot holds one 1 MiB-aligned guest window at
-// `slot_off = 64 - rem` (rem = addr & 63), so any bind address (even an unaligned index base) sits at a 64-byte
-// aligned buffer offset `64 + (addr - base - rem)`. Slots are allocated lazily (<= 96), never fatal on OOM, and
-// refreshed at submission time from the pages the CPU wrote since the last flush (plat_written_pages).
-#define PS4_GEO_WIN (1ull << 20)
-#define PS4_GEO_SLOTS 95
+// ---- PS4 extended guest region direct import [HEAP_BASE + HEAP_MAX, GUEST_STACK_BASE)
+// EoW allocates its NVN vertex / index pools with svc 0x2C MapPhysicalMemory in this region. Import each 16 MiB
+// chunk or 64 MiB group directly (host import, zero copy) on first use; only fall back to ps4_geo when a chunk or
+// group was not mapped directly.
+#define PS4_EXT_BASE (HEAP_BASE + HEAP_MAX)
+#define PS4_EXT_SIZE (GUEST_STACK_OFF - (HEAP_OFF + HEAP_MAX))
+#define PS4_EXT_CHUNKS (PS4_EXT_SIZE / PLAT_PS4_EXT_CHUNK)
+#define PS4_EXT_GROUPS (PS4_EXT_SIZE / PLAT_PS4_VERTEX_HEAP_GROUP)
+_Static_assert((PS4_EXT_SIZE % PLAT_PS4_EXT_CHUNK) == 0, "PS4 extended region must divide into 16 MiB chunks");
+_Static_assert((PS4_EXT_SIZE % PLAT_PS4_VERTEX_HEAP_GROUP) == 0, "PS4 extended region must divide into 64 MiB groups");
+static struct { VkBuffer buf; VkDeviceMemory mem; bool refused; } ext_gc[PS4_EXT_CHUNKS];
+static struct { VkBuffer buf; VkDeviceMemory mem; bool refused; } ext_vh[PS4_EXT_GROUPS];
+
+static bool ps4_ext_import_at(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off, uint64_t *left) {
+    if (heap_cc != 0 || gmir_on() || !g_vk.host_import || addr < PS4_EXT_BASE || addr >= PS4_EXT_BASE + PS4_EXT_SIZE)
+        return false;
+    uint64_t o = addr - PS4_EXT_BASE;
+    if (size > PS4_EXT_SIZE - o) return false;
+    uint64_t k = o / PLAT_PS4_EXT_CHUNK, in = o % PLAT_PS4_EXT_CHUNK;
+    uint64_t chunk_left = PLAT_PS4_EXT_CHUNK - in;
+    uint64_t g = o / PLAT_PS4_VERTEX_HEAP_GROUP, in_g = o % PLAT_PS4_VERTEX_HEAP_GROUP;
+    uint64_t group_left = PLAT_PS4_VERTEX_HEAP_GROUP - in_g;
+    // For size == 0 (indirect index window), prefer a 64 MiB group if near the end of a 16 MiB chunk (< 64 KiB left).
+    bool prefer_chunk = size ? (size <= chunk_left) : (chunk_left >= (64ull << 10) || group_left <= chunk_left);
+    if (prefer_chunk && plat_ps4_ext_chunk_direct(k * PLAT_PS4_EXT_CHUNK)) {
+        if (!ext_gc[k].buf && !ext_gc[k].refused) {
+            uint64_t base = PS4_EXT_BASE + k * PLAT_PS4_EXT_CHUNK;
+            plat_os_write_begin(base, PLAT_PS4_EXT_CHUNK);
+            VkResult r = host_import_ptr((void *)(uintptr_t)base, PLAT_PS4_EXT_CHUNK, &ext_gc[k].buf, &ext_gc[k].mem, false);
+            plat_os_write_end();
+            if (r != VK_SUCCESS) {
+                ext_gc[k].refused = true;
+                static int logged;
+                if (logged++ < 4)
+                    LOG("[vk] PS4 ext chunk import at %llx refused (%d)\n", (unsigned long long)base, r);
+            } else {
+                ext_chunks_n++;
+            }
+        }
+        if (ext_gc[k].buf && heap_cc == 0) {
+            *buf = ext_gc[k].buf;
+            *off = (VkDeviceSize)in;
+            if (left) *left = chunk_left;
+            stat_ext_binds++;
+            return true;
+        }
+    }
+    if ((!size || size <= group_left) && plat_ps4_ext_group_direct(g * PLAT_PS4_VERTEX_HEAP_GROUP)) {
+        if (!ext_vh[g].buf && !ext_vh[g].refused) {
+            uint64_t base = PS4_EXT_BASE + g * PLAT_PS4_VERTEX_HEAP_GROUP;
+            plat_os_write_begin(base, PLAT_PS4_VERTEX_HEAP_GROUP);
+            VkResult r = host_import_ptr((void *)(uintptr_t)base, PLAT_PS4_VERTEX_HEAP_GROUP, &ext_vh[g].buf, &ext_vh[g].mem, false);
+            plat_os_write_end();
+            if (r != VK_SUCCESS) {
+                ext_vh[g].refused = true;
+                static int logged;
+                if (logged++ < 4)
+                    LOG("[vk] PS4 ext group import at %llx refused (%d)\n", (unsigned long long)base, r);
+            } else {
+                ext_groups_n++;
+            }
+        }
+        if (ext_vh[g].buf && heap_cc == 0) {
+            *buf = ext_vh[g].buf;
+            *off = (VkDeviceSize)in_g;
+            if (left) *left = group_left;
+            stat_ext_binds++;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- PS4 bounded geometry cache: 256 x 256 KiB windows (max 64 MiB) + 32 exact spans (max 32 MiB)
+// EoW allocates its NVN vertex / index pools outside the 2 GiB heap import, so guest_direct_ binds them through
+// the geometry cache when they were not backed by a direct import. Each window slot is keyed on its 256 KiB base
+// only (never on the bind alignment; a bind needing an unaligned index base shifts the window copy by
+// `slot_off = 64 - align_rem`), so one slot serves all aligned binds in the window. Windows are refreshed at
+// submission time from the pages the CPU wrote since the last flush (plat_written_pages). Ranges larger than a
+// window or crossing its boundary use an exact 64 KiB-aligned span (bounded at 32 MiB).
+#define PS4_GEO_WIN (256ull << 10)
+#define PS4_GEO_SLOTS 256
 #define PS4_GEO_ALIGN 64ull
+#define PS4_GEO_HT_SIZE 512
+#define PS4_GEO_HT_MASK (PS4_GEO_HT_SIZE - 1)
+#define PS4_GEO_SPAN_MAX 32
+#define PS4_GEO_SPAN_CAP (32ull << 20)
+#define PS4_GEO_SPAN_MAX_SZ (8ull << 20)
+#define PS4_GEO_SPAN_ALIGN (64ull << 10)
 typedef struct {
-    uint64_t base;       // 1 MiB-aligned guest window (0: no slot yet)
-    uint32_t rem;        // addr & (PS4_GEO_ALIGN - 1) at the bind (part of the key)
+    uint64_t base;       // window: 256 KiB-aligned guest base; span: 64 KiB-aligned guest lo
+    uint64_t hi;         // span: 64 KiB-aligned guest end
+    uint32_t rem;        // span: align_rem it was copied for (window slots use shift)
+    uint32_t shift;      // slot_off the buffer contents start at (0 or 64 - align_rem)
     uint32_t gen;        // vc_page_gen last copied
     uint64_t used_seq;   // last submission that read the slot
     uint64_t prev_seq;   // prior submission before current pending use (must finish before CPU overwrite)
+    uint64_t cap;        // span: payload capacity (bytes)
     VkBuffer buf;
     VmaAllocation mem;
     uint8_t *ptr;        // mapped host pointer
 } Ps4GeoSlot;
 static Ps4GeoSlot ps4_geo[PS4_GEO_SLOTS];
+static Ps4GeoSlot ps4_geo_spans[PS4_GEO_SPAN_MAX];
 static bool ps4_geo_refused;
 static int ps4_geo_pend[PS4_GEO_SLOTS];
 static int ps4_geo_npend;
+static int ps4_geo_span_pend[PS4_GEO_SPAN_MAX];
+static int ps4_geo_span_npend;
+static uint64_t ps4_geo_span_bytes;
+static int16_t ps4_geo_ht[PS4_GEO_HT_SIZE];
+static bool ps4_geo_ht_init;
+
+static void ps4_geo_ht_clear(void) {
+    for (int i = 0; i < PS4_GEO_HT_SIZE; i++) ps4_geo_ht[i] = -1;
+    ps4_geo_ht_init = true;
+}
+
+static uint32_t ps4_geo_hash(uint64_t base) {
+    uint64_t x = base >> 8;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return (uint32_t)x & PS4_GEO_HT_MASK;
+}
+
+static int ps4_geo_ht_find(uint64_t base) {
+    if (!ps4_geo_ht_init) ps4_geo_ht_clear();
+    uint32_t h = ps4_geo_hash(base);
+    for (int n = 0; n < PS4_GEO_HT_SIZE; n++, h = (h + 1) & PS4_GEO_HT_MASK) {
+        int16_t s = ps4_geo_ht[h];
+        if (s < 0) return -1;
+        if (ps4_geo[s].buf && ps4_geo[s].base == base) return s;
+    }
+    return -1;
+}
+
+static void ps4_geo_ht_rebuild(void) {
+    for (int i = 0; i < PS4_GEO_HT_SIZE; i++) ps4_geo_ht[i] = -1;
+    ps4_geo_ht_init = true;
+    for (int s = 0; s < ps4_geo_n; s++) {
+        if (!ps4_geo[s].buf || !ps4_geo[s].base) continue;
+        uint32_t h = ps4_geo_hash(ps4_geo[s].base);
+        while (ps4_geo_ht[h] >= 0) h = (h + 1) & PS4_GEO_HT_MASK;
+        ps4_geo_ht[h] = (int16_t)s;
+    }
+}
 
 static bool ps4_geo_slot_create(Ps4GeoSlot *e) {
     if (ps4_geo_refused) return false;
@@ -6398,12 +6533,107 @@ static bool ps4_geo_slot_create(Ps4GeoSlot *e) {
     return true;
 }
 
-static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
-    if (!plat_write_tracking_live() || !size || size > PS4_GEO_WIN) { stat_geo_misses++; return false; }
+static bool ps4_geo_span_get(uint64_t addr, uint64_t size, uint32_t align_rem, VkBuffer *buf, VkDeviceSize *off) {
+    if (size > PS4_GEO_SPAN_MAX_SZ || addr < GUEST_LO || addr >= GUEST_HI || size > GUEST_HI - addr) {
+        stat_geo_misses++;
+        return false;
+    }
+    uint64_t lo = addr & ~(PS4_GEO_SPAN_ALIGN - 1);
+    uint64_t hi = (addr + size + PS4_GEO_SPAN_ALIGN - 1) & ~(PS4_GEO_SPAN_ALIGN - 1);
+    if (lo < GUEST_LO || hi > GUEST_HI || hi <= lo) { stat_geo_misses++; return false; }
+    uint64_t span_sz = hi - lo;
+    if (span_sz > PS4_GEO_SPAN_MAX_SZ) { stat_geo_misses++; return false; }
+    if (!pt_init()) { stat_geo_misses++; return false; }
+    uint64_t p0 = (lo - PT_LO) / VC_PAGE, npages = span_sz / VC_PAGE;
+    if (p0 + npages > PT_PAGES) { stat_geo_misses++; return false; }
+    for (uint64_t p = 0; p < npages; p++)
+        if (vc_page_gpu[p0 + p]) { stat_geo_misses++; return false; }
+    if (!plat_guest_committed(lo, span_sz)) { stat_geo_misses++; return false; }
+
+    uint64_t pend = vk_pending_seq();
+    uint64_t completed = vk_completed_seq();
+    for (int i = 0; i < ps4_geo_span_n; i++) {
+        Ps4GeoSlot *e = &ps4_geo_spans[i];
+        if (!e->buf || e->rem != align_rem || addr < e->base || addr + size > e->hi) continue;
+        if (e->used_seq != pend) {
+            e->prev_seq = e->used_seq;
+            e->used_seq = pend;
+            ps4_geo_span_pend[ps4_geo_span_npend++] = i;
+        }
+        stat_geo_hits++;
+        stat_geo_span_hits++;
+        uint64_t slot_off = align_rem ? PS4_GEO_ALIGN - align_rem : 0;
+        *buf = e->buf;
+        *off = (VkDeviceSize)(slot_off + (addr - e->base));
+        return true;
+    }
+    int idx = -1;
+    if (!ps4_geo_refused && ps4_geo_span_n < PS4_GEO_SPAN_MAX &&
+        ps4_geo_span_bytes + span_sz <= PS4_GEO_SPAN_CAP) {
+        int s = ps4_geo_span_n;
+        Ps4GeoSlot *e = &ps4_geo_spans[s];
+        memset(e, 0, sizeof *e);
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = span_sz + PS4_GEO_ALIGN,
+                                 .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        memset(&info, 0, sizeof info);
+        VkResult r = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, &info);
+        if (r != VK_SUCCESS || !info.pMappedData) {
+            if (r == VK_SUCCESS) vmaDestroyBuffer(g_vk.vma, e->buf, e->mem);
+            memset(e, 0, sizeof *e);
+            ps4_geo_refused = true;
+            LOG("[vk] PS4 geometry span cache stopped: buffer allocation failed (%d%s)\n", r,
+                r == VK_SUCCESS ? ", not host-visible" : "");
+            stat_geo_misses++;
+            return false;
+        }
+        e->ptr = info.pMappedData;
+        e->cap = span_sz;
+        ps4_geo_span_bytes += span_sz;
+        ps4_geo_span_n++;
+        idx = s;
+    } else {  // full or over budget: reuse a completed span with enough capacity (no realloc)
+        for (int i = 0; i < ps4_geo_span_n; i++) {
+            Ps4GeoSlot *v = &ps4_geo_spans[i];
+            if (!v->buf || v->cap < span_sz) continue;
+            if (v->used_seq > completed || v->used_seq >= pend) continue;
+            if (idx < 0 || v->used_seq < ps4_geo_spans[idx].used_seq) idx = i;
+        }
+        if (idx < 0) { stat_geo_misses++; return false; }
+    }
+    Ps4GeoSlot *e = &ps4_geo_spans[idx];
+    e->base = lo;
+    e->hi = hi;
+    e->rem = align_rem;
+    e->shift = 0;
+    e->gen = 0;
+    e->used_seq = 0;
+    e->prev_seq = 0;
+    if (e->used_seq != pend) {
+        e->prev_seq = e->used_seq;
+        e->used_seq = pend;
+        ps4_geo_span_pend[ps4_geo_span_npend++] = idx;
+    }
+    stat_geo_hits++;
+    stat_geo_span_hits++;
+    uint64_t slot_off = align_rem ? PS4_GEO_ALIGN - align_rem : 0;
+    *buf = e->buf;
+    *off = (VkDeviceSize)(slot_off + (addr - lo));
+    return true;
+}
+
+static bool ps4_geo_get(uint64_t addr, uint64_t size, uint32_t align_rem, VkBuffer *buf, VkDeviceSize *off) {
+    if (!plat_write_tracking_live() || !size || align_rem >= PS4_GEO_ALIGN) { stat_geo_misses++; return false; }
     if (addr < GUEST_LO) { stat_geo_misses++; return false; }
     uint64_t base = addr & ~(PS4_GEO_WIN - 1);
-    uint32_t rem = (uint32_t)(addr & (PS4_GEO_ALIGN - 1));
     uint64_t in_win = addr - base;
+    if (size > PS4_GEO_WIN || in_win + size > PS4_GEO_WIN) {
+        if (size <= PS4_GEO_SPAN_MAX_SZ) return ps4_geo_span_get(addr, size, align_rem, buf, off);
+        stat_geo_misses++;
+        return false;
+    }
     if (base < GUEST_LO || base >= GUEST_HI || PS4_GEO_WIN > GUEST_HI - base || in_win + size > PS4_GEO_WIN) {
         stat_geo_misses++;
         return false;
@@ -6415,35 +6645,54 @@ static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
         if (vc_page_gpu[p0 + p]) { stat_geo_misses++; return false; }
     if (!plat_guest_committed(base, PS4_GEO_WIN)) { stat_geo_misses++; return false; }
 
+    uint32_t slot_off = align_rem ? (uint32_t)(PS4_GEO_ALIGN - align_rem) : 0;
     uint64_t pend = vk_pending_seq();
-    int idx = -1;
-    for (int i = 0; i < ps4_geo_n; i++)
-        if (ps4_geo[i].buf && ps4_geo[i].base == base && ps4_geo[i].rem == rem) { idx = i; break; }
+    uint64_t completed = vk_completed_seq();
+    int idx = ps4_geo_ht_find(base);
+    if (idx >= 0 && ps4_geo[idx].shift != slot_off) {
+        Ps4GeoSlot *v = &ps4_geo[idx];
+        if (v->used_seq < pend && v->used_seq <= completed) {  // safe to re-shift: GPU is done with the old layout
+            v->shift = slot_off;
+            v->gen = 0;
+            v->prev_seq = 0;
+        } else {
+            stat_geo_misses++;
+            return false;
+        }
+    }
     if (idx < 0) {
         if (ps4_geo_refused) { stat_geo_misses++; return false; }
         if (ps4_geo_n < PS4_GEO_SLOTS) {
-            Ps4GeoSlot *e = &ps4_geo[ps4_geo_n];
+            int s = ps4_geo_n;
+            Ps4GeoSlot *e = &ps4_geo[s];
             memset(e, 0, sizeof *e);
             if (!ps4_geo_slot_create(e)) { stat_geo_misses++; return false; }
-            idx = ps4_geo_n++;
-        } else {  // evict the least recently used slot not used by the pending submission
+            e->base = base;
+            e->shift = slot_off;
+            e->gen = 0;
+            e->used_seq = 0;
+            e->prev_seq = 0;
+            ps4_geo_n++;
+            idx = s;
+        } else {  // evict the oldest slot whose GPU work completed; never wait in the render path
             for (int i = 0; i < ps4_geo_n; i++) {
                 Ps4GeoSlot *v = &ps4_geo[i];
-                if (!v->buf || v->used_seq >= pend) continue;
-                if (idx < 0 || v->used_seq < ps4_geo[idx].used_seq) idx = i;
+                if (!v->buf) continue;
+                if (v->used_seq <= completed && v->used_seq < pend &&
+                    (idx < 0 || v->used_seq < ps4_geo[idx].used_seq)) idx = i;
             }
             if (idx < 0) { stat_geo_misses++; return false; }
             Ps4GeoSlot *v = &ps4_geo[idx];
-            if (v->used_seq && v->used_seq > vk_completed_seq()) vk_wait_seq(v->used_seq);
-            v->base = 0;
-            v->rem = 0;
+            v->base = base;
+            v->shift = slot_off;
             v->gen = 0;
             v->used_seq = 0;
             v->prev_seq = 0;
         }
+        ps4_geo_ht_rebuild();
     }
     Ps4GeoSlot *e = &ps4_geo[idx];
-    if (!e->base) { e->base = base; e->rem = rem; e->gen = 0; e->prev_seq = 0; }
+    if (!e->base) { e->base = base; e->shift = slot_off; e->gen = 0; e->prev_seq = 0; }
     if (e->used_seq != pend) {
         e->prev_seq = e->used_seq;
         e->used_seq = pend;
@@ -6451,53 +6700,79 @@ static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSiz
     }
     stat_geo_hits++;
     *buf = e->buf;
-    *off = (VkDeviceSize)(PS4_GEO_ALIGN - rem + (addr - base));
+    *off = (VkDeviceSize)(slot_off + (addr - base));
     return true;
 }
 
 static int ps4_geo_pend_cmp(const void *a, const void *b) {
     const Ps4GeoSlot *x = &ps4_geo[*(const int *)a], *y = &ps4_geo[*(const int *)b];
     if (x->base != y->base) return x->base < y->base ? -1 : 1;
-    return x->rem < y->rem ? -1 : x->rem > y->rem;
+    return x->shift < y->shift ? -1 : x->shift > y->shift;
 }
 
 void ps4_geo_flush(void) {
-    if (!ps4_geo_npend) return;
-    qsort(ps4_geo_pend, (size_t)ps4_geo_npend, sizeof ps4_geo_pend[0], ps4_geo_pend_cmp);
+    if (!ps4_geo_npend && !ps4_geo_span_npend) return;
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
-    for (int i = 0; i < ps4_geo_npend;) {
-        uint64_t lo = ps4_geo[ps4_geo_pend[i]].base, hi = lo + PS4_GEO_WIN;
-        int j = i + 1;
-        for (; j < ps4_geo_npend; j++) {
-            uint64_t b = ps4_geo[ps4_geo_pend[j]].base;
-            if (b > hi) break;
-            if (b + PS4_GEO_WIN > hi) hi = b + PS4_GEO_WIN;
-        }
-        for (uint64_t q = lo; q < hi;) {  // <= 4096 pages (16 MiB) per query: pages[] never truncates
-            uint64_t chunk = 4096ull * VC_PAGE;
-            if (chunk > hi - q) chunk = hi - q;
-            uint64_t pg = VC_PAGE;
-            int n = plat_written_pages(q, chunk, pages, 4096, &pg);
-            if (n < 0 || pg != VC_PAGE) {
-                for (uint64_t p = (q - PT_LO) / VC_PAGE; p < (q + chunk - PT_LO) / VC_PAGE && p < PT_PAGES; p++)
-                    vc_page_gen[p] = g;
-            } else {
-                for (int k = 0; k < n && k < 4096; k++) {
-                    if (pages[k] < PT_LO) continue;
-                    uint64_t p = (pages[k] - PT_LO) / VC_PAGE;
-                    if (p < PT_PAGES) vc_page_gen[p] = g;
-                }
+    uint64_t chunk_max = 4096ull * VC_PAGE;  // 16 MiB per query: pages[] never truncates
+    if (ps4_geo_npend) {
+        qsort(ps4_geo_pend, (size_t)ps4_geo_npend, sizeof ps4_geo_pend[0], ps4_geo_pend_cmp);
+        for (int i = 0; i < ps4_geo_npend;) {
+            uint64_t lo = ps4_geo[ps4_geo_pend[i]].base, hi = lo + PS4_GEO_WIN;
+            int j = i + 1;
+            for (; j < ps4_geo_npend; j++) {
+                uint64_t b = ps4_geo[ps4_geo_pend[j]].base;
+                if (b > hi) break;
+                if (b + PS4_GEO_WIN > hi) hi = b + PS4_GEO_WIN;
             }
-            q += chunk;
+            for (uint64_t q = lo; q < hi;) {
+                uint64_t chunk = chunk_max;
+                if (chunk > hi - q) chunk = hi - q;
+                uint64_t pg = VC_PAGE;
+                int n = plat_written_pages(q, chunk, pages, 4096, &pg);
+                if (n < 0 || pg != VC_PAGE) {
+                    for (uint64_t p = (q - PT_LO) / VC_PAGE; p < (q + chunk - PT_LO) / VC_PAGE && p < PT_PAGES; p++)
+                        vc_page_gen[p] = g;
+                } else {
+                    for (int k = 0; k < n && k < 4096; k++) {
+                        if (pages[k] < PT_LO) continue;
+                        uint64_t p = (pages[k] - PT_LO) / VC_PAGE;
+                        if (p < PT_PAGES) vc_page_gen[p] = g;
+                    }
+                }
+                q += chunk;
+            }
+            i = j;
         }
-        i = j;
+    }
+    if (ps4_geo_span_npend) {
+        for (int i = 0; i < ps4_geo_span_npend; i++) {
+            Ps4GeoSlot *e = &ps4_geo_spans[ps4_geo_span_pend[i]];
+            if (!e->buf || !e->base || e->hi <= e->base) continue;
+            for (uint64_t q = e->base; q < e->hi;) {
+                uint64_t chunk = chunk_max;
+                if (chunk > e->hi - q) chunk = e->hi - q;
+                uint64_t pg = VC_PAGE;
+                int n = plat_written_pages(q, chunk, pages, 4096, &pg);
+                if (n < 0 || pg != VC_PAGE) {
+                    for (uint64_t p = (q - PT_LO) / VC_PAGE; p < (q + chunk - PT_LO) / VC_PAGE && p < PT_PAGES; p++)
+                        vc_page_gen[p] = g;
+                } else {
+                    for (int k = 0; k < n && k < 4096; k++) {
+                        if (pages[k] < PT_LO) continue;
+                        uint64_t p = (pages[k] - PT_LO) / VC_PAGE;
+                        if (p < PT_PAGES) vc_page_gen[p] = g;
+                    }
+                }
+                q += chunk;
+            }
+        }
     }
     uint64_t npages = PS4_GEO_WIN / VC_PAGE;
     for (int i = 0; i < ps4_geo_npend; i++) {
         Ps4GeoSlot *e = &ps4_geo[ps4_geo_pend[i]];
         if (!e->buf || !e->ptr || !e->base) continue;
-        uint64_t slot_off = PS4_GEO_ALIGN - e->rem;
+        uint64_t slot_off = e->shift;
         uint64_t p0 = (e->base - PT_LO) / VC_PAGE;
         bool copied = false;
         if (e->gen == 0) {
@@ -6526,7 +6801,42 @@ void ps4_geo_flush(void) {
         e->prev_seq = 0;
         e->gen = g;
     }
+    for (int i = 0; i < ps4_geo_span_npend; i++) {
+        Ps4GeoSlot *e = &ps4_geo_spans[ps4_geo_span_pend[i]];
+        if (!e->buf || !e->ptr || !e->base || e->hi <= e->base) continue;
+        uint64_t span_sz = e->hi - e->base;
+        uint64_t slot_off = e->rem ? PS4_GEO_ALIGN - e->rem : 0;
+        uint64_t p0 = (e->base - PT_LO) / VC_PAGE;
+        uint64_t spages = span_sz / VC_PAGE;
+        bool copied = false;
+        if (e->gen == 0) {
+            if (e->prev_seq && e->prev_seq > vk_completed_seq()) vk_wait_seq(e->prev_seq);
+            memcpy(e->ptr + slot_off, (const void *)(uintptr_t)e->base, span_sz);
+            stat_geo_copied_bytes += span_sz;
+            copied = true;
+        } else {
+            bool waited = false;
+            for (uint64_t p = 0; p < spages;) {
+                if (p0 + p >= PT_PAGES || vc_page_gen[p0 + p] <= e->gen) { p++; continue; }
+                uint64_t start = p;
+                while (p < spages && p0 + p < PT_PAGES && vc_page_gen[p0 + p] > e->gen) p++;
+                if (!waited) {
+                    if (e->prev_seq && e->prev_seq > vk_completed_seq()) vk_wait_seq(e->prev_seq);
+                    waited = true;
+                }
+                uint64_t bytes = (p - start) * VC_PAGE;
+                memcpy(e->ptr + slot_off + start * VC_PAGE,
+                       (const void *)(uintptr_t)(e->base + start * VC_PAGE), bytes);
+                stat_geo_copied_bytes += bytes;
+                copied = true;
+            }
+        }
+        if (copied) vmaFlushAllocation(g_vk.vma, e->mem, 0, VK_WHOLE_SIZE);
+        e->prev_seq = 0;
+        e->gen = g;
+    }
     ps4_geo_npend = 0;
+    ps4_geo_span_npend = 0;
 }
 #endif
 
@@ -6685,6 +6995,12 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
                 *off = o - ((uint64_t)k << gc_shift);
                 return true;
             }
+#if defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+            // A range crossing a 16 MiB chunk: try the 64 MiB grouped vertex heap before the copy cache.
+            if ((int)((o + size - 1) >> gc_shift) != (int)(o >> gc_shift) &&
+                ps4_vertex_heap_direct(o, size, buf, off))
+                return true;
+#endif
         } else {
             if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
             if (gmem_buf && addr + size <= HEAP_BASE + gmem_size) {
@@ -6694,16 +7010,12 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
                 return true;
             }
         }
+    } else {
+        // Extended guest region beyond the heap: direct-import its 16 MiB chunks / 64 MiB groups before the cache.
+        if (ps4_ext_import_at(addr, size, buf, off, NULL)) return true;
     }
-    // Outside the heap or crossing an imported 16 MiB chunk: the bounded 1 MiB-window geometry cache.
-    if (ps4_geo_get(addr, size, buf, off)) return true;
-#if defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
-    if (in_heap && gc_lazy) {
-        uint64_t o = addr - HEAP_BASE;
-        if ((int)((o + size - 1) >> gc_shift) != (int)(o >> gc_shift))
-            return ps4_vertex_heap_direct(o, size, buf, off);
-    }
-#endif
+    // Final fallback: bounded geometry cache (windows + exact spans).
+    if (ps4_geo_get(addr, size, 0, buf, off)) return true;
     return false;
 #endif
 }
@@ -6828,6 +7140,10 @@ static bool indirect_cache_ok(void) {
 // import). need: false when it has fewer than that. No copy and no vertex cache entry: the GPU's writes are in the
 // heap, a copy of it would hold what was there before a dispatch.
 static bool heap_import_at(uint64_t addr, uint64_t need, VkBuffer *buf, VkDeviceSize *off, uint64_t *left) {
+#ifdef __ORBIS__
+    if (addr >= PS4_EXT_BASE && addr < PS4_EXT_BASE + PS4_EXT_SIZE)
+        return ps4_ext_import_at(addr, need, buf, off, left);
+#endif
     if (!addr || addr < HEAP_BASE || addr - HEAP_BASE >= HEAP_MAX || gmir_on()) return false;
     uint64_t o = addr - HEAP_BASE;
     if (gc_lazy) {
@@ -6836,7 +7152,25 @@ static bool heap_import_at(uint64_t addr, uint64_t need, VkBuffer *buf, VkDevice
         if (!gc[k].buf && !gc_import(k)) return false;
         VkDeviceSize in = (VkDeviceSize)(o - ((uint64_t)k << gc_shift));
         uint64_t n = gc[k].size > in ? gc[k].size - in : 0;
-        if (!n || need > n) return false;
+        if (need > n) {
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+            if (ps4_vertex_heap_direct(o, need, buf, off)) {
+                *left = PLAT_PS4_VERTEX_HEAP_GROUP - (o % PLAT_PS4_VERTEX_HEAP_GROUP);
+                return true;
+            }
+#endif
+            return false;
+        }
+#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+        if (need == 0 && n < INDIRECT_INDEX_WINDOW) {
+            uint64_t group_left = PLAT_PS4_VERTEX_HEAP_GROUP - (o % PLAT_PS4_VERTEX_HEAP_GROUP);
+            if (group_left > n && ps4_vertex_heap_direct(o, 1, buf, off)) {
+                *left = group_left;
+                return true;
+            }
+        }
+#endif
+        if (!n) return false;
         *buf = gc[k].buf, *off = in, *left = n;
         return true;
     }
@@ -6898,12 +7232,28 @@ void vk_exec_reset(void) {
     memset(vertex_heap, 0, sizeof vertex_heap);
 #endif
 #ifdef __ORBIS__
+    for (size_t i = 0; i < PS4_EXT_CHUNKS; i++) {
+        if (ext_gc[i].buf) { vkDestroyBuffer(g_vk.dev, ext_gc[i].buf, NULL); vkFreeMemory(g_vk.dev, ext_gc[i].mem, NULL); }
+    }
+    memset(ext_gc, 0, sizeof ext_gc);
+    for (size_t i = 0; i < PS4_EXT_GROUPS; i++) {
+        if (ext_vh[i].buf) { vkDestroyBuffer(g_vk.dev, ext_vh[i].buf, NULL); vkFreeMemory(g_vk.dev, ext_vh[i].mem, NULL); }
+    }
+    memset(ext_vh, 0, sizeof ext_vh);
+    ext_chunks_n = ext_groups_n = 0;
     for (int i = 0; i < ps4_geo_n; i++)
         if (ps4_geo[i].buf) vmaDestroyBuffer(g_vk.vma, ps4_geo[i].buf, ps4_geo[i].mem);
     memset(ps4_geo, 0, sizeof ps4_geo);
     ps4_geo_n = 0;
     ps4_geo_npend = 0;
+    for (int i = 0; i < ps4_geo_span_n; i++)
+        if (ps4_geo_spans[i].buf) vmaDestroyBuffer(g_vk.vma, ps4_geo_spans[i].buf, ps4_geo_spans[i].mem);
+    memset(ps4_geo_spans, 0, sizeof ps4_geo_spans);
+    ps4_geo_span_n = 0;
+    ps4_geo_span_npend = 0;
+    ps4_geo_span_bytes = 0;
     ps4_geo_refused = false;
+    ps4_geo_ht_clear();
 #endif
     gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
@@ -7928,61 +8278,67 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 
 // (indirect_gpu) Can this draw's arguments be read by the GPU? Fills *ind; false: keep the flush path (the reasons are
 // listed with the helpers above). r: the CMD_DRAW_*_INDIRECT record; d: the draw it would become (the mode is r's).
+#ifdef __ORBIS__
+#define IND_FAIL(why, ctr) do { indirect_why = (why); stat_ind_why_##ctr++; return false; } while (0)
+#else
+#define IND_FAIL(why, ctr) do { indirect_why = (why); return false; } while (0)
+#endif
 static bool indirect_draw_begin(const CmdRec *r, const CmdRec *d, IndirectArgs *ind) {
     indirect_why = NULL;
     indirect_win = 0;
-    if (!indirect_gpu()) { indirect_why = "off (LARECOMP_INDIRECT_GPU)"; return false; }
-    if (!gwp_on()) { indirect_why = "no dispatch-results tracking (LARECOMP_VK_GW_WAIT)"; return false; }
-    if (g_interp_replaying || g_interp_log) { indirect_why = "frame interpolation"; return false; }
-    if (!indirect_cache_ok()) { indirect_why = "non-coherent heap, CPU cache maintenance"; return false; }
+    if (!indirect_gpu()) IND_FAIL("off (LARECOMP_INDIRECT_GPU)", other);
+    if (!gwp_on()) IND_FAIL("no dispatch-results tracking (LARECOMP_VK_GW_WAIT)", other);
+    if (g_interp_replaying || g_interp_log) IND_FAIL("frame interpolation", other);
+    if (!indirect_cache_ok()) IND_FAIL("non-coherent heap, CPU cache maintenance", other);
     const bool indexed = r->op == CMD_DRAW_ELEMENTS_INDIRECT;
     uint64_t args = indexed ? r->x[3] : r->x[1];
     uint64_t ib = indexed ? r->x[2] : 0;
-    if (args < HEAP_BASE || (args & 3) || args - HEAP_BASE + (indexed ? 20 : 16) > HEAP_MAX) {
-        indirect_why = "arguments outside the heap (or 4-byte alignment)";
-        return false;
-    }
+#ifdef __ORBIS__
+    if (args < HEAP_BASE || args >= GUEST_STACK_BASE || (args & 3) ||
+        (indexed ? 20ull : 16ull) > GUEST_STACK_BASE - args)
+        IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
+#else
+    if (args < HEAP_BASE || (args & 3) || args - HEAP_BASE + (indexed ? 20 : 16) > HEAP_MAX)
+        IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
+#endif
     VkPrimitiveTopology topo;
     uint8_t cls;
-    if (!topology((uint32_t)d->x[0], &topo, &cls)) {  // (an expanded topology: its counts are the CPU's)
-        indirect_why = "topology expanded on the CPU";
-        return false;
-    }
+    if (!topology((uint32_t)d->x[0], &topo, &cls))  // (an expanded topology: its counts are the CPU's)
+        IND_FAIL("topology expanded on the CPU", other);
     uint64_t left;
-    if (!heap_import_at(args, indexed ? 20 : 16, &ind->abuf, &ind->aoff, &left)) {
-        indirect_why = "arguments not inside one imported range";
-        return false;
-    }
+    if (!heap_import_at(args, indexed ? 20 : 16, &ind->abuf, &ind->aoff, &left))
+        IND_FAIL("arguments not inside one imported range", args);
     if (indexed) {
         uint32_t isz = r->x[1] == 1 ? 2 : r->x[1] == 2 ? 4 : 0;
-        if (!isz) { indirect_why = "8-bit indices (widened on the CPU)"; return false; }
-        if (ib < HEAP_BASE || (ib & (isz - 1)) || ib - HEAP_BASE >= HEAP_MAX) {
-            indirect_why = "index base outside the heap (or its alignment)";
-            return false;
-        }
-        if (!heap_import_at(ib, 0, &ind->ibuf, &ind->ioff, &left) || left < INDIRECT_INDEX_WINDOW) {
-            indirect_why = "index window smaller than 64 KB";
-            return false;
-        }
+        if (!isz) IND_FAIL("8-bit indices (widened on the CPU)", idx);
+#ifdef __ORBIS__
+        if (ib < HEAP_BASE || ib >= GUEST_STACK_BASE || (ib & (isz - 1)))
+            IND_FAIL("index base outside the heap (or its alignment)", idx);
+#else
+        if (ib < HEAP_BASE || (ib & (isz - 1)) || ib - HEAP_BASE >= HEAP_MAX)
+            IND_FAIL("index base outside the heap (or its alignment)", idx);
+#endif
+        if (!heap_import_at(ib, 0, &ind->ibuf, &ind->ioff, &left) || left < INDIRECT_INDEX_WINDOW)
+            IND_FAIL("index window smaller than 64 KB", idx);
         indirect_win = left;
     }
     for (int s = 0; s < 17 && s < st.nstream; s++) {
         Range v = st.vbuf[s];
         if (!v.addr) continue;  // (the zero binding: no data)
-        if (!v.size) { indirect_why = "vertex stream with no declared range"; return false; }
+        if (!v.size) IND_FAIL("vertex stream with no declared range", vtx);
         VkBuffer vb;
         VkDeviceSize vo;
         if (!heap_import_at(v.addr, v.size, &vb, &vo, &left)) {
 #ifdef __ORBIS__
             // Cross-chunk or out-of-heap (EoW's 0x40c... pools): the geometry cache binds the full declared range.
-            if (ps4_geo_get(v.addr, v.size, &vb, &vo)) continue;
+            if (ps4_geo_get(v.addr, v.size, 0, &vb, &vo)) continue;
 #endif
-            indirect_why = "a vertex stream outside one imported range";
-            return false;
+            IND_FAIL("a vertex stream outside one imported range", vtx);
         }
     }
     return true;
 }
+#undef IND_FAIL
 
 // The draw's state as a variant record (shader_prep.h; as renderer.m: both backends record the same lines)
 static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
@@ -8945,9 +9301,9 @@ static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind) {
             bool idx_direct = false;
             if (iaddr % isz == 0) idx_direct = guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off);
 #ifdef __ORBIS__
-            else {  // the geometry cache's 64-byte-aligned slot offsets handle an unaligned index base
+            else {  // the geometry cache's shifted slot offsets handle an unaligned index base
                 bind_note(1, iaddr, (uint64_t)count * isz);
-                idx_direct = ps4_geo_get(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off);
+                idx_direct = ps4_geo_get(iaddr, (uint64_t)count * isz, (uint32_t)(iaddr & (isz - 1)), &ib.buf, &ib.off);
             }
 #endif
             if (idx_direct) {

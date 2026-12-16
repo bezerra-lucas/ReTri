@@ -156,7 +156,7 @@ else ()
     message(FATAL_ERROR "PS4_PGO must be off, generate or use (got '${PS4_PGO}')")
 endif ()
 
-option(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP "Test in-place vertex and index bindings across heap chunks" OFF)
+option(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP "Test in-place vertex and index bindings across heap chunks" ON)
 if(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
     set_property(SOURCE
         "${RETRI_ROOT}/runtime/platform/ps4.c" "${RETRI_ROOT}/runtime/nvn/vulkan/exec.c"

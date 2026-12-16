@@ -77,7 +77,17 @@ void ps4_kit_configure_heap(ps4_kit_heap_options *o) {
 #define PS4_HEAP_CHUNK    0x1000000ull
 #define PS4_CPU_RUN_MAX   (4ull << 20)
 #define PS4_COMMIT_PAGES  (GUEST_SIZE / PS4_COMMIT_PAGE)
+// The region between the GPU heap and the guest stacks is where EoW maps its NVN asset pools through svc 0x2C;
+// backing it in 16 MiB chunks / 64 MiB groups (like the heap) lets VK_EXT_external_memory_host import them
+// without copies.
+#define PS4_EXT_OFF  (HEAP_OFF + HEAP_MAX)
+#define PS4_EXT_SIZE (GUEST_STACK_OFF - PS4_EXT_OFF)
 _Static_assert(HEAP_OFF % PS4_HEAP_CHUNK == 0 && HEAP_MAX % PS4_HEAP_CHUNK == 0, "GPU heap chunk boundaries");
+_Static_assert(PS4_EXT_OFF % PS4_HEAP_CHUNK == 0 && PS4_EXT_SIZE % PS4_HEAP_CHUNK == 0, "ext chunk boundaries");
+_Static_assert(PS4_EXT_SIZE % PLAT_PS4_VERTEX_HEAP_GROUP == 0, "ext group boundaries");
+_Static_assert(PS4_EXT_SIZE / PS4_HEAP_CHUNK <= 128 && PS4_EXT_SIZE / PLAT_PS4_VERTEX_HEAP_GROUP <= 64,
+               "ext direct bitmaps");
+_Static_assert(PLAT_PS4_EXT_CHUNK == PS4_HEAP_CHUNK, "ext chunk size match");
 _Static_assert(GUEST_SIZE % PS4_COMMIT_PAGE == 0, "guest page boundaries");
 #define PS4_WB_ONION     0
 #define PS4_MAP_FIXED    0x10
@@ -93,6 +103,8 @@ static uint64_t g_lo, g_hi;
 static _Atomic uint8_t g_commit_bits[(PS4_COMMIT_PAGES + 7) / 8];
 static pthread_mutex_t g_commit_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_commit_bytes, g_heap_bytes;
+static _Atomic uint64_t g_ext_chunk_direct[2];  // (128 bits for the ext region's 16 MiB chunks)
+static _Atomic uint64_t g_ext_group_direct;     // (64 bits for its 64 MiB groups)
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
 _Static_assert(HEAP_MAX % PLAT_PS4_VERTEX_HEAP_GROUP == 0 && HEAP_MAX / PLAT_PS4_VERTEX_HEAP_GROUP <= 64,
                "vertex heap group bitmap");
@@ -106,9 +118,27 @@ bool plat_ps4_vertex_heap_grouped(uint64_t offset) {
 }
 #endif
 
+bool plat_ps4_ext_chunk_direct(uint64_t offset) {
+    if (offset >= PS4_EXT_SIZE || (offset % PS4_HEAP_CHUNK) != 0) return false;
+    uint64_t idx = offset / PS4_HEAP_CHUNK;
+    return (atomic_load_explicit(&g_ext_chunk_direct[idx >> 6], memory_order_acquire) >> (idx & 63)) & 1u;
+}
+
+bool plat_ps4_ext_group_direct(uint64_t offset) {
+    if (offset >= PS4_EXT_SIZE || (offset % PLAT_PS4_VERTEX_HEAP_GROUP) != 0) return false;
+    uint64_t idx = offset / PLAT_PS4_VERTEX_HEAP_GROUP;
+    return (atomic_load_explicit(&g_ext_group_direct, memory_order_acquire) >> idx) & 1u;
+}
+
 static bool page_is_committed(uint64_t addr) {
     uint64_t page = (addr - g_lo) / PS4_COMMIT_PAGE;
     return atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed) & (1u << (page & 7));
+}
+
+static bool range_any_committed(uint64_t base, uint64_t len) {
+    for (uint64_t a = base; a < base + len; a += PS4_COMMIT_PAGE)
+        if (page_is_committed(a)) return true;
+    return false;
 }
 
 bool plat_guest_committed(uint64_t addr, uint64_t size) {
@@ -295,15 +325,64 @@ static bool map_guest_run(uint64_t base, uint64_t len, uint64_t align, off_t dme
 
 static bool commit_range_locked(uint64_t start, uint64_t end) {
     const uint64_t heap_start = g_lo + HEAP_OFF, heap_end = heap_start + HEAP_MAX;
+#ifdef PLAT_PS4_EXT_CHUNK
+    const uint64_t ext_start = heap_end, ext_end = g_lo + GUEST_STACK_OFF;
+#endif
     const off_t dmem_total = (off_t)ps4_sceKernelGetDirectMemorySize();
     while (start < end) {
         const bool in_heap = start >= heap_start && start < heap_end;
+#ifdef PLAT_PS4_EXT_CHUNK
+        const bool in_ext = start >= ext_start && start < ext_end;
+        if (in_ext) {
+            const uint64_t chunk_base = start & ~(PS4_HEAP_CHUNK - 1);
+            // Back a whole untouched chunk in one direct mapping so it can be imported zero-copy; fall through to
+            // the 64 KiB page runs when direct memory is too fragmented, so an import never adds an OOM failure.
+            if (chunk_base >= ext_start && !range_any_committed(chunk_base, PS4_HEAP_CHUNK)) {
+                uint64_t mapped = 0;
+                bool grouped_ext = false;
+                if ((chunk_base - ext_start) % PLAT_PS4_VERTEX_HEAP_GROUP == 0 &&
+                    chunk_base + PLAT_PS4_VERTEX_HEAP_GROUP <= end &&
+                    chunk_base + PLAT_PS4_VERTEX_HEAP_GROUP <= ext_end &&
+                    !range_any_committed(chunk_base, PLAT_PS4_VERTEX_HEAP_GROUP) &&
+                    map_guest_run(chunk_base, PLAT_PS4_VERTEX_HEAP_GROUP, PS4_HEAP_CHUNK, dmem_total, true)) {
+                    mapped = PLAT_PS4_VERTEX_HEAP_GROUP;
+                    grouped_ext = true;
+                } else if (map_guest_run(chunk_base, PS4_HEAP_CHUNK, PS4_HEAP_CHUNK, dmem_total, true)) {
+                    mapped = PS4_HEAP_CHUNK;
+                }
+                if (mapped) {
+                    memset((void *)(uintptr_t)chunk_base, 0, mapped);
+                    for (uint64_t addr = chunk_base; addr < chunk_base + mapped; addr += PS4_COMMIT_PAGE) {
+                        const uint64_t page = (addr - g_lo) / PS4_COMMIT_PAGE;
+                        const uint8_t bits = atomic_load_explicit(&g_commit_bits[page >> 3], memory_order_relaxed);
+                        atomic_store_explicit(&g_commit_bits[page >> 3], bits | (1u << (page & 7)), memory_order_relaxed);
+                    }
+                    atomic_fetch_add_explicit(&g_commit_bytes, mapped, memory_order_relaxed);
+                    pwt_note_committed(chunk_base, mapped);
+                    const uint64_t first = (chunk_base - ext_start) / PS4_HEAP_CHUNK;
+                    const unsigned chunks = (unsigned)(mapped / PS4_HEAP_CHUNK);
+                    for (unsigned i = 0; i < chunks; i++)
+                        atomic_fetch_or_explicit(&g_ext_chunk_direct[(first + i) >> 6],
+                                                 UINT64_C(1) << ((first + i) & 63), memory_order_release);
+                    if (grouped_ext)
+                        atomic_fetch_or_explicit(&g_ext_group_direct,
+                            UINT64_C(1) << ((chunk_base - ext_start) / PLAT_PS4_VERTEX_HEAP_GROUP),
+                            memory_order_release);
+                    start = chunk_base + mapped;
+                    continue;
+                }
+            }
+        }
+#endif
         const uint64_t step = in_heap ? PS4_HEAP_CHUNK : PS4_COMMIT_PAGE;
         const uint64_t base = start & ~(step - 1);
         start = base + step;
         if (page_is_committed(base)) continue;
         if (!in_heap) {
-            const uint64_t limit = base < heap_start && heap_start < end ? heap_start : end;
+            uint64_t limit = base < heap_start && heap_start < end ? heap_start : end;
+#ifdef PLAT_PS4_EXT_CHUNK
+            if (in_ext && ext_end < limit) limit = ext_end;
+#endif
             while (start < limit && start - base < PS4_CPU_RUN_MAX && !page_is_committed(start))
                 start += step;
         }
@@ -367,6 +446,9 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     memset(g_commit_bits, 0, sizeof g_commit_bits);
     atomic_store(&g_commit_bytes, 0);
     atomic_store(&g_heap_bytes, 0);
+    atomic_store(&g_ext_chunk_direct[0], 0);
+    atomic_store(&g_ext_chunk_direct[1], 0);
+    atomic_store(&g_ext_group_direct, 0);
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
     atomic_store(&g_grouped_vertex_heap, 0);
 #endif
@@ -421,8 +503,9 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     if (addr >= g_lo && addr < g_hi) plat_commit(addr, size);
     int32_t p = prot == PLAT_PROT_NONE ? 0 : prot == PLAT_PROT_READ ? 1 : 3;
-    if (addr >= g_lo + HEAP_OFF && addr + size <= g_lo + HEAP_OFF + HEAP_MAX) {
-        p |= PS4_PROT_GPU_RW;  // (the heap is imported into Vulkan with the GPU's access bits)
+    if (addr >= g_lo + HEAP_OFF && addr < g_lo + GUEST_STACK_OFF &&
+        size <= (g_lo + GUEST_STACK_OFF) - addr) {
+        p |= PS4_PROT_GPU_RW;  // (the heap and extended region are imported into Vulkan with the GPU's access bits)
         // (a debug watch page: tracking stops claiming its faults; a write access coming back counts as written)
         if (prot == PLAT_PROT_RW) pwt_os_write(addr, size);
         else pwt_unwatch(addr, size);
@@ -516,10 +599,11 @@ void plat_dmem_aliasing(void) {
 // Separate the frame thread and Vulkan recorder from the guest's background work.
 extern void *retri_sce_pthread_self(void) __asm__("scePthreadSelf");
 extern int retri_sce_pthread_setaffinity(void *thread, uint64_t mask) __asm__("scePthreadSetaffinity");
-#define CORE_GUEST    0x07u
-#define CORE_RECORDER 0x08u
-#define CORE_GAME     0x10u
-#define CORE_RENDER   0x20u
+#define CORE_GUEST    0x03u  // Cores 0-1 (Cluster 0)
+#define CORE_RENDER   0x04u  // Core 2 (Cluster 0: shares L2 with Recorder)
+#define CORE_RECORDER 0x08u  // Core 3 (Cluster 0: shares L2 with Render)
+#define CORE_GAME     0x10u  // Core 4 (Cluster 1: exclusive 2 MiB L2 for game CPU)
+#define CORE_VSYNC    0x20u  // Core 5 (Cluster 1: sleeps 99.9% in vblank)
 
 static bool ps4_affinity_enabled(void) {
     const char *value = getenv("LARECOMP_PCORE");
@@ -538,8 +622,8 @@ static void ps4_set_affinity(uint64_t mask) {
 void plat_thread_perf_core(int role) {
     if (!ps4_affinity_enabled()) return;
     if (role < 0 || role >= 4) return;
-    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_RENDER, CORE_RECORDER};
-    static const int priorities[] = {400, 340, 310, 340};
+    static const uint64_t masks[] = {CORE_GAME, CORE_RENDER, CORE_VSYNC, CORE_RECORDER};
+    static const int priorities[] = {340, 340, 310, 340};
     ps4_set_affinity(masks[role]);
     ps4_kit_set_thread_priority(priorities[role]);
 }

@@ -687,6 +687,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x02: case 0x03: x[0] = R_OK; break;  // SetMemoryPermission / SetMemoryAttribute
     case 0x04:  // MapMemory(dst, src, size): src is inaccessible while mapped, so copying is equivalent
+        if (!x[2]) { x[0] = R_OK; break; }
+        if (x[0] < GUEST_LO || x[0] >= GUEST_HI || x[2] > GUEST_HI - x[0]) { x[0] = R_OUT_OF_RESOURCE; break; }
+        plat_commit(x[0], x[2]);
+        plat_os_write(x[0], x[2]);
         memcpy((void *)x[0], (void *)x[1], x[2]);
         region_add(x[0], x[2], 0xB, 3);
         x[0] = R_OK;
@@ -884,6 +888,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     }
     case 0x2C:  // MapPhysicalMemory(addr, size)
+        if (!x[1]) { x[0] = R_OK; break; }
+        if (x[0] < GUEST_LO || x[0] >= GUEST_HI || x[1] > GUEST_HI - x[0]) { x[0] = R_OUT_OF_RESOURCE; break; }
+        plat_commit(x[0], x[1]);
+        plat_os_write(x[0], x[1]);
         memset((void *)x[0], 0, x[1]);
         region_add(x[0], x[1], 0x7, 3);
         x[0] = R_OK;
