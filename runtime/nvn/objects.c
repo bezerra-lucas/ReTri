@@ -284,8 +284,14 @@ NVN(nvnMemoryPoolBuilderGetFlags) { RET(G(uint32_t, A(0), 8)); }
 NVN(nvnMemoryPoolBuilderGetMemory) { RET(G(uint64_t, A(0), 0x10)); }
 NVN(nvnMemoryPoolBuilderGetSize) { RET(G(uint64_t, A(0), 0x18)); }
 
-static NvnPool pools[256];
+static NvnPool pools[1024];
 static int npools;
+static pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
+RT_ON_RESET(nvn_pools_reset) {
+    pthread_mutex_lock(&pools_lock);
+    npools = 0;
+    pthread_mutex_unlock(&pools_lock);
+}  // (reboot: pool addresses in the old guest memory)
 NVN(nvnMemoryPoolInitialize) {
     NvnPool *p = calloc(1, sizeof *p);
     p->storage = G(uint64_t, A(1), 0x10);
@@ -293,17 +299,38 @@ NVN(nvnMemoryPoolInitialize) {
     p->flags = G(uint32_t, A(1), 8);
     SET_HOST(A(0), p);
     if (getenv("LARECOMP_LOG_BINDS")) LOG("[pool] %llx + %llu KB flags %#x\n", (unsigned long long)p->storage, (unsigned long long)(p->size >> 10), p->flags);
-    if (npools < 256) pools[npools++] = *p;  // (debug: nvn_pool_flags_at)
+    pthread_mutex_lock(&pools_lock);
+    if (npools < 1024) pools[npools++] = *p;  // (debug: nvn_pool_flags_at)
+    pthread_mutex_unlock(&pools_lock);
     RET(1);
 }
 // (debug) the flags of the pool holding a guest address (-1: none): CPU_NO_ACCESS 1, CPU_UNCACHED 2, CPU_CACHED 4,
 // GPU_NO_ACCESS 8, GPU_UNCACHED 0x10, GPU_CACHED 0x20, SHADER_CODE 0x40, COMPRESSIBLE 0x80, PHYSICAL 0x100, VIRTUAL 0x200
 int nvn_pool_flags_at(uint64_t addr) {
+    int flags = -1;
+    pthread_mutex_lock(&pools_lock);
     for (int i = npools - 1; i >= 0; i--)
-        if (addr >= pools[i].storage && addr < pools[i].storage + pools[i].size) return (int)pools[i].flags;
-    return -1;
+        if (addr >= pools[i].storage && addr < pools[i].storage + pools[i].size) { flags = (int)pools[i].flags; break; }
+    pthread_mutex_unlock(&pools_lock);
+    return flags;
 }
-NVN(nvnMemoryPoolFinalize) { interp_free_begin(INTERP_FREE_POOL, HOST(NvnPool, A(0)) ? HOST(NvnPool, A(0))->size : 0); free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); interp_free_end(); }
+NVN(nvnMemoryPoolFinalize) {
+    NvnPool *p = HOST(NvnPool, A(0));
+    interp_free_begin(INTERP_FREE_POOL, p ? p->size : 0);
+    if (p) {
+        // Drop this pool's flags entry before freeing it (a new pool can reuse the storage with other flags).
+        pthread_mutex_lock(&pools_lock);
+        for (int i = npools - 1; i >= 0; i--)
+            if (pools[i].storage == p->storage && pools[i].size == p->size) {
+                memmove(&pools[i], &pools[i + 1], (size_t)(npools - i - 1) * sizeof *pools);
+                npools--;
+            }
+        pthread_mutex_unlock(&pools_lock);
+        free(p);
+    }
+    SET_HOST(A(0), 0);
+    interp_free_end();
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address

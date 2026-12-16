@@ -10,6 +10,7 @@
 #include "../rt.h"
 #include "../settings.h"
 #include "hud_stats.h"
+#include "interp.h"
 #include "pace.h"
 #include "slowframe.h"
 
@@ -139,7 +140,7 @@
 #define PACE_CLEAR_MIN 40
 #define PACE_ENOUGH_MIN 60
 extern __thread uint64_t g_blocked_ns;  // kernel.c: this thread's time blocked in waits / sleeps
-static bool pace_slow;
+static _Atomic bool pace_slow;
 static uint64_t stat_pace_over;
 static int ncpu;  // frames of the last 60 over by CPU time (see "Resolution first")
 int pace_cpu_frames(void) { return ncpu; }
@@ -360,6 +361,20 @@ void pace_hud(PaceHud *h) {
 static double gpu_avg = -1;
 double pace_gpu_frame_ms(void) { return gpu_avg; }
 
+// The GPU's total work for a game frame: the game's own frame plus, with frame generation active, its in-betweens'
+// GPU cost (a mid's replay and compose). The 30 fps hold's headroom check uses this so it doesn't release into
+// half-speed when the real + mid work still doesn't fit 60.
+static double pace_gpu_total(void) {
+#ifndef PACE_TEST
+    if (gpu_avg >= 0 && interp_wanted() == INTERP_ON && interp_last_mids() > 0) {
+        double img = interp_image_gpu_ms();
+        if (img > 0) return gpu_avg + img;
+        return gpu_avg * 2;  // (not measured yet: assume the mid costs as much as the game's frame)
+    }
+#endif
+    return gpu_avg;
+}
+
 // The waits of the ways back, from their base and the backoff (the clear way capped at 4x, as its frame count was)
 static uint64_t wait_ns(uint64_t base, int backoff, int cap) { return base * (uint64_t)(backoff < cap ? backoff : cap); }
 
@@ -499,7 +514,7 @@ void pace_frame(void) {
     }
     if (__atomic_exchange_n(&try_60, 0, __ATOMIC_ACQ_REL) && on && pace_slow) {  // (see above)
         LOG("[pace] dynamic resolution looks for 60: trying 60\n");
-        pace_slow = late_hold = false, back_at = now, try_back = true, gpu_back = gpu_avg;
+        pace_slow = late_hold = false, back_at = now, try_back = true, gpu_back = pace_gpu_total();
         clear = calm = cpu_clear = 0, gpu_said = 0;
         nover = nbusy = ncpu = 0;
         memset(over, 0, sizeof over);
@@ -671,9 +686,10 @@ void pace_frame(void) {
         // PACE_GPU_LATE_BACKOFF_MS, or - held for busy frames - PACE_GPU_BACKOFF_UNDER_MS under the GPU time of that
         // return (its time at 30 said nothing about 60; untimed, nothing was learned); the enough way keeps the first
         // try's limit, so the backoff only lengthens the wait.)
-        bool gpu_fits = gpu_avg < (late_hold ? PACE_GPU_LATE_MS : PACE_GPU_MS);
-        bool gpu_clear = gpu_fits && (backoff == 1 || (late_hold ? gpu_avg < PACE_GPU_LATE_BACKOFF_MS
-                                                                 : gpu_back >= 0 && gpu_avg < gpu_back - PACE_GPU_BACKOFF_UNDER_MS));
+        double gnow = pace_gpu_total();  // (real frame + active in-betweens, with frame generation on)
+        bool gpu_fits = gnow < (late_hold ? PACE_GPU_LATE_MS : PACE_GPU_MS);
+        bool gpu_clear = gpu_fits && (backoff == 1 || (late_hold ? gnow < PACE_GPU_LATE_BACKOFF_MS
+                                                                 : gpu_back >= 0 && gnow < gpu_back - PACE_GPU_BACKOFF_UNDER_MS));
         // The ways back want a time of headroom - 2 s (clear) and 5 s (enough), times the backoff - and a floor of
         // frames, so a machine that only just got there doesn't count it: they were frame counts (60, 150), which on a
         // slow machine are 7.4 s and 18 s instead of 2 and 5 (the waits grew with how slow the machine was).
@@ -683,7 +699,7 @@ void pace_frame(void) {
             char b[48] = "";
             if (gpu_fits && !late_hold && gpu_back >= 0) snprintf(b, sizeof b, " (%.1f before the failed return)", gpu_back);
             LOG("[pace] %d gameplay frames with clear CPU headroom (%.1f ms a frame at 60 on average), but the GPU takes %.1f ms "
-                "a frame%s: %s\n", cpu_clear, avg, gpu_avg, b,
+                "a frame%s: %s\n", cpu_clear, avg, gnow, b,
                 gpu_fits ? "backing off, waiting for enough headroom" : "staying at 30");
         }
         clear = gpu_clear && cpu_clear ? clear + 1 : 0;
@@ -694,12 +710,12 @@ void pace_frame(void) {
         bool calm_ok = calm >= PACE_ENOUGH_MIN && now - calm_at >= wait_ns(PACE_ENOUGH_NS, backoff, PACE_BACKOFF_MAX);
         if (clear_ok || calm_ok) {
             char g[32];
-            if (gpu_avg >= 0) snprintf(g, sizeof g, ", gpu %.1f ms", gpu_avg);
+            if (gnow >= 0) snprintf(g, sizeof g, ", gpu %.1f ms", gnow);
             else snprintf(g, sizeof g, ", gpu not timed");
             LOG("[pace] %d frames, %.1f s with %s headroom on gameplay frames (%.1f ms a frame at 60 on average, median %.1f, at most "
                 "%.1f%s): back to the game's own choice\n", clear_ok ? clear : calm, (clear_ok ? now - clear_at : now - calm_at) / 1e9,
                 clear_ok ? "clear" : "enough", avg, med, peak, g);
-            pace_slow = false, nover = nbusy = ncpu = 0, back_at = now, try_back = false, gpu_back = gpu_avg;
+            pace_slow = false, nover = nbusy = ncpu = 0, back_at = now, try_back = false, gpu_back = gnow;
             memset(over, 0, sizeof over);
             memset(recent, 0, sizeof recent);
         }

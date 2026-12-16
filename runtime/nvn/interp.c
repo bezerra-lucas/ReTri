@@ -52,6 +52,15 @@
 
 bool g_interp_log, g_interp_replaying;
 uint64_t g_interp_present_frame;
+static _Atomic int g_interp_last_mids;
+int interp_last_mids(void) { return atomic_load(&g_interp_last_mids); }
+void interp_note_mids(int mids) { atomic_store(&g_interp_last_mids, mids > 0 ? mids : 0); }
+
+#ifdef __ORBIS__
+#define INTERP_FRAME_BYTES (32ull << 20)   // 3 frames: at most 96 MiB on the console
+#else
+#define INTERP_FRAME_BYTES (256ull << 20)
+#endif
 
 int interp_wanted(void) {
     static int env = -2;
@@ -62,9 +71,9 @@ int interp_wanted(void) {
         if (env >= 0) LOG("[interp] LARECOMP_INTERP=%s\n", e);
     }
     if (env >= 0) return env;
-    // (another game: off - its indirect draws and depth clip bypass the replay tape (renderer.m E_*), so the
-    // in-betweens would miss them; LARECOMP_INTERP above still turns it on for tests)
-    if (game_other()) return INTERP_OFF;
+#ifdef __APPLE__
+    if (game_other()) return INTERP_OFF;  // (Metal backend has no EoW indirect-args snapshot yet)
+#endif
     return g_settings.frame_interp ? INTERP_ON : INTERP_OFF;
 }
 
@@ -101,7 +110,8 @@ typedef struct {
 
 static Frame fr[3];
 static Frame *cur = &fr[0], *prev = &fr[1], *prev2 = &fr[2];  // (prev2: the frame before prev - object identity, below)
-static bool prev_valid, frame_open, force_cut, can_blend;
+static bool prev_valid, frame_open, can_blend;
+static _Atomic bool force_cut;
 static _Atomic uint64_t called[256];  // the game thread's present call time per frame (interp_stamp)
 static uint8_t *blend_bytes; static uint64_t blend_n, blend_cap;
 
@@ -201,7 +211,7 @@ static void index_prev(void) {
 static uint8_t *p_used; static uint32_t p_used_cap;
 static bool blendable(float a, float b);
 static float cut_threshold(void);
-static bool history_reset;  // a forced cut (a level change, a resize): the object identity chain starts over
+static _Atomic bool history_reset;  // a forced cut (a level change, a resize): the object identity chain starts over
 // How far apart two draws' objects are: the per-object uniforms (vertex stage, slots 2 and up: the model matrix, the
 // bones). The shared buffers (slots 0, 1: the pass, the camera) say nothing about the object and their unwritten tails
 // hold leftovers that differ from frame to frame (HUD quads: -3e38, 255, 1268 in slot 0's last rows).
@@ -276,7 +286,7 @@ static void match_all(void) {
     // by identity: the object's draw in prev2 (same per-object buffer addresses) and that draw's partner in prev
     st_id_pairs = st_content_pairs = st_new_objects = st_order_pairs = 0;
     if (order_check < 0) { const char *e = getenv("LARECOMP_INTERP_ORDER_CHECK"); order_check = !e || atoi(e); }
-    if (prev2->ndraws && !prev2->overflow && !history_reset) {
+    if (prev2->ndraws && !prev2->overflow && !atomic_load_explicit(&history_reset, memory_order_acquire)) {
         index_prev2();
         static int32_t *inv; static uint32_t inv_cap;  // prev2's draw -> prev's draw paired with it
         if (prev2->ndraws > inv_cap) { inv_cap = prev2->cap_draws; inv = realloc(inv, sizeof *inv * inv_cap); }
@@ -462,7 +472,7 @@ const void *interp_cbuf(int stage, int k, int slot, const void *src, uint64_t si
     }
     if (!frame_open || !cur->ndraws) return src;
     DrawRec *d = &cur->draws[cur->ndraws - 1];
-    if (cur->nbytes + size > (256u << 20)) { cur->overflow = true; return src; }
+    if (cur->nbytes + size > INTERP_FRAME_BYTES) { cur->overflow = true; return src; }
     while (cur->nbytes + size > cur->cap_bytes) {
         cur->cap_bytes = cur->cap_bytes ? cur->cap_bytes * 2 : (8u << 20);
         cur->bytes = realloc(cur->bytes, cur->cap_bytes);
@@ -487,7 +497,7 @@ void interp_storage(uint64_t addr, uint64_t size) {
     if (g_interp_replaying || !frame_open || !addr || !size) return;
     if (size > 0x10000) size = 0x10000;
     for (uint32_t i = 0; i < cur->nsto; i++) if (cur->sto[i].addr == addr) return;
-    if (cur->nbytes + size > (256u << 20)) { cur->overflow = true; return; }
+    if (cur->nbytes + size > INTERP_FRAME_BYTES) { cur->overflow = true; return; }
     while (cur->nbytes + size > cur->cap_bytes) { cur->cap_bytes = cur->cap_bytes ? cur->cap_bytes * 2 : (8u << 20); cur->bytes = realloc(cur->bytes, cur->cap_bytes); }
     GROW(cur->sto, cur->nsto, cur->cap_sto, 64);
     cur->sto[cur->nsto++] = (StoRec){addr, size, cur->nbytes};
@@ -621,9 +631,9 @@ int interp_gpu_allowed(int mids, double interval_ms) {
     static int budget_on = -1;
     if (budget_on < 0) { const char *e = getenv("LARECOMP_INTERP_GPU_BUDGET"); budget_on = !e || atoi(e); }
     if (mids <= 0 || !budget_on) return mids;
-    {   // no more than the game's own 60 gets
+    {   // no more than the game's own 60 gets: at 60 Hz with the game at 30 fps (D 33.3 ms), one mid (60 output)
         int m60 = (int)lround((mids + 1) * 16.667 / fmin(fmax(interval_ms, 16.667), 50)) - 1;
-        if (m60 < 1) m60 = 1;
+        if (m60 < 1) m60 = 1;  // (a 30 fps game on a 60 Hz display keeps its single mid: never clamped to 0)
         if (mids > m60) mids = m60;
     }
     // the game's frames, timed here (both backends call this once a game frame): late is over 1.5 of its own interval
@@ -639,9 +649,10 @@ int interp_gpu_allowed(int mids, double interval_ms) {
     static bool slow_at_start;
     static uint64_t win_t0;  // (when the current TRY_FRAMES window started)
     {   // a new situation: the next try soon (a level change, a setting, a pause)
-        extern const char *game_level_name(void);
+        extern const char *game_level_name(void);           // hle/widescreen.c
+        extern const char *warp_other_current_level(void);  // hle/warp_other.c (EoW's level, from its file read)
         static char level[64];
-        const char *lv = game_level_name();
+        const char *lv = game_other() ? warp_other_current_level() : game_level_name();
         bool fresh = atomic_exchange(&budget_reset, false) || gap > 1000.0;
         if (strncmp(lv, level, sizeof level - 1)) strlcpy(level, lv, sizeof level), fresh = true;
         if (fresh) {
@@ -728,7 +739,10 @@ static void log_cut(int why, const char *more) {
     if (on) LOG("[interp-cut] f%llu %s: %s%s\n", (unsigned long long)s_frame_no, game_level_name(), cut_name[why], more ? more : "");
 }
 
-void interp_force_cut(void) { force_cut = true; history_reset = true; }
+void interp_force_cut(void) {
+    atomic_store_explicit(&history_reset, true, memory_order_release);
+    atomic_store_explicit(&force_cut, true, memory_order_release);
+}
 
 // Dusklight starts a new presentation epoch - no blending, history cleared - on a native gap over 250 ms
 // (src/dusk/game_clock.cpp): its sim never runs while it presents, so that is its only race. Ours runs ahead on its
@@ -796,14 +810,14 @@ bool interp_frame_end(bool log_next) {
     for (uint32_t j = 0; j < cur->ndraws; j++) cur->draws[j].pair = -1;  // (set by match_all when the frame is paired)
     if (!was_open || !cur->ndraws || cur->overflow) return false;
     s_frames++;
-    if (force_cut) { force_cut = false; log_cut(0, NULL); return false; }
+    if (atomic_exchange_explicit(&force_cut, false, memory_order_acq_rel)) { log_cut(0, NULL); return false; }
     if (!prev_valid || prev->overflow) { log_cut(1, NULL); return false; }
     index_prev();
     assign_objects(cur);
     dump_frames();
     match_all();
     for (uint32_t j = 0; j < cur->ndraws; j++) cur->draws[j].pair = p_match[j] >= 0 ? p_match[j] : -1;
-    history_reset = false;  // (this frame paired without the old chain: from here on it is the chain)
+    atomic_store_explicit(&history_reset, false, memory_order_release);  // (this frame paired without the old chain: from here on it is the chain)
     s_id_pairs += st_id_pairs, s_order_pairs += st_order_pairs, s_content_pairs += st_content_pairs, s_new_objects += st_new_objects;
     float cut = cut_threshold();
     int stages = blend_stages();
@@ -1576,4 +1590,54 @@ void interp_log_stats(void) {
     s_shots = s_mids = s_late = s_skipped = s_gave_way = s_no_gpu = s_replays = 0;
     s_replay_cpu = s_replay_cpu_max = s_prep = s_L = s_replay_gpu = s_compose_gpu = 0;
     st_replay_misses = st_replay_draws = st_replay_cb_miss = 0;
+}
+
+// In-place reboot (vk_exec_reset; GPU idle, guest threads stopped): drop the tapes and all per-boot state, leaving
+// every struct allocatable again for the next boot.
+void interp_reset(void) {
+    for (int i = 0; i < 3; i++) {
+        Frame *f = &fr[i];
+        free(f->sto); free(f->dout); free(f->draws); free(f->cbs); free(f->bytes); free(f->handles);
+        memset(f, 0, sizeof *f);
+    }
+    cur = &fr[0], prev = &fr[1], prev2 = &fr[2];
+    prev_valid = frame_open = can_blend = false;
+    atomic_store_explicit(&force_cut, false, memory_order_release);
+    atomic_store_explicit(&history_reset, false, memory_order_release);
+    free(blend_bytes); blend_bytes = NULL; blend_n = blend_cap = 0;
+    free(p_used); p_used = NULL; p_used_cap = 0;
+    free(p_order); p_order = NULL; p_order_cap = 0;
+    free(p_match); p_match = NULL;
+    free(plans); plans = NULL; nplans = plans_cap = 0;
+    plans_serial = ~0ull;
+    frame_serial++;
+    last_cb = -1;
+    rp_draw = rp_cb = 0, rp_cur = -1;
+    st_replay_misses = st_replay_draws = st_replay_cb_miss = 0;
+    atomic_store(&rp_total_ns, 0), atomic_store(&rp_since, 0);
+    rp_salt = 0, rp_t0 = 0;
+    atomic_store(&free_kinds, 0), atomic_store(&free_gen, 0);
+    for (int i = 0; i < 256; i++) atomic_store(&called[i], 0), atomic_store(&stamps[i], 0);
+    g_interp_log = g_interp_replaying = false;
+    g_interp_present_frame = 0;
+    atomic_store(&g_interp_last_mids, 0);
+    atomic_store(&budget_reset, true);
+    pthread_mutex_lock(&img_lock);
+    img_replay_ms = img_compose_ms = img_game_ms = img_cpu_ms = -1;
+    img_replay_acc = 0;
+    pres_min_cur = 1e9, pres_min_prev = -1, pres_seen = 0;
+    atomic_store(&pres_n, 0);
+    atomic_store(&s_gpu_n, 0), atomic_store(&s_compose_n, 0);
+    pthread_mutex_unlock(&img_lock);
+    s_frames = s_draws = s_matched = s_changed = s_cut_cbs = s_blended_cbs = s_id_pairs = s_order_pairs = s_content_pairs = s_new_objects = s_class_snaps = s_toggled = s_integral = s_wraps = s_discont = s_onoff = s_rot_blocks = s_rot_switch = s_split = s_reused = 0;
+    memset(s_cuts, 0, sizeof s_cuts), memset(s_frees, 0, sizeof s_frees), memset(s_free_cuts, 0, sizeof s_free_cuts);
+    s_free_pool_bytes = 0, s_frame_no = 0;
+    s_shots = s_mids = s_late = s_skipped = s_gave_way = s_no_gpu = s_replays = 0;
+    s_replay_cpu = s_replay_cpu_max = s_prep = s_L = s_replay_gpu = s_compose_gpu = 0;
+    s_sto_checks = s_sto_bytes = 0;
+    sched_L = 0, win_i = win_n = calm = 0, last_at = 0;
+    memset(win_need, 0, sizeof win_need);
+    lat_sum = lat_max = lag_sum = lat_t0 = 0, lat_n = lag_n = 0;
+    memset(occ_keys, 0, sizeof occ_keys), memset(occ_cnt, 0, sizeof occ_cnt);
+    memset(m_idx, 0xff, sizeof m_idx), memset(i_idx, 0xff, sizeof i_idx);
 }

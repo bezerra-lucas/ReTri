@@ -188,6 +188,17 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
 // frame: with the lookup inlined, every guest indirect call saved and restored registers on the way through (it was
 // 17% of the game thread's samples in Mabe on an M-series Mac, with the macOS TLS call).
 __attribute__((noinline)) static void dispatch_miss(Cpu *c) {
+    uint64_t pc = c->pc;
+    if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
+        if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();  // (HLE calls aren't cached: a reboot's safe point)
+        unsigned i = (unsigned)((pc - HLE_BASE) / 16);
+        if (__builtin_expect(i < (unsigned)hle_count, 1)) {
+            GuestFn fn = hle_slots[i].fn;
+            if (__builtin_expect(fn != NULL, 1)) {
+                __attribute__((musttail)) return fn(c);
+            }
+        }
+    }
     GuestFn f = dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }

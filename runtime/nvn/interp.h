@@ -9,6 +9,12 @@ enum { INTERP_OFF = 0, INTERP_MEASURE = 1, INTERP_ON = 2 };
 // What's wanted now (the setting, or LARECOMP_INTERP): the backend's present asks once per game frame.
 int interp_wanted(void);
 
+// Frame generation's active in-between count for the current game frame (> 0: in-betweens are being produced).
+// The backend notes the count it made; the pacer and dynamic resolution read it (and add the mid frame's GPU cost).
+int interp_last_mids(void);
+void interp_note_mids(int mids);
+void interp_reset(void);  // (vk_exec_reset: in-place reboot drops the tapes and all per-boot state)
+
 // The executor's hooks (renderer.m). g_interp_log: the frame being executed is logged (draws + uniform copies);
 // g_interp_replaying: a replay runs (skip side effects, read the logged / blended uniforms).
 extern bool g_interp_log, g_interp_replaying;

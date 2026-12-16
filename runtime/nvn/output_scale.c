@@ -25,8 +25,17 @@
 #include "../game_addresses.h"
 #include "../hle.h"
 #include "../settings.h"
+#include "interp.h"
 #include "output_scale.h"
 #include "pace.h"
+
+// Dynamic resolution also runs in the standalone controller test (tools/test_dynres.c), which has no interp.c:
+// weak defaults let the real symbols override when the runtime is linked.
+#if !defined(__ORBIS__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((weak)) int interp_wanted(void) { return 0; }
+__attribute__((weak)) int interp_last_mids(void) { return 0; }
+__attribute__((weak)) double interp_image_gpu_ms(void) { return -1; }
+#endif
 
 #define MAX_TEX 16384.0
 
@@ -105,6 +114,7 @@ static double g_down_gw[4];   // and their G + W
 static int g_down_fast_votes;  // decisions in a row missing 60 outright
 static double g_prev_G = -1, g_prev_W;  // the decision before's G and W (a step down's target: the two averaged)
 static double g_dyn_gpu_sum, g_dyn_win_sum, g_last_t, g_dyn_dt[DYN_NMAX], g_dec_t0 = -1;
+static double g_dyn_gpu_s[DYN_NMAX], g_dyn_win_s[DYN_NMAX];  // per-frame samples (outlier-filtered at a decision)
 static int g_dyn_n, g_dyn_gpu_n, g_dyn_good;
 static double g_dyn_cool_until, g_dyn_raise_wait = DYN_RAISE_WAIT, g_dyn_raise_at;
 static double g_dyn_last_raise = -100, g_dyn_last_lower = -100;
@@ -498,7 +508,13 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
     if (dt > 250) return;  // (loading, menus, a stall: not the GPU's steady state)
     if (g_dyn_n == 0) g_dec_t0 = now;
     g_dyn_dt[g_dyn_n++] = dt;
-    if (game_ms >= 0) { g_dyn_gpu_sum += game_ms; g_dyn_win_sum += fmax(0, win_ms); g_dyn_gpu_n++; }
+    if (game_ms >= 0) {
+        if (g_dyn_gpu_n < DYN_NMAX) {
+            g_dyn_gpu_s[g_dyn_gpu_n] = game_ms;
+            g_dyn_win_s[g_dyn_gpu_n] = fmax(0, win_ms);
+        }
+        g_dyn_gpu_sum += game_ms, g_dyn_win_sum += fmax(0, win_ms), g_dyn_gpu_n++;
+    }
     if (g_dyn_n < DYN_NMAX && (g_dyn_n < 4 || now - g_dec_t0 < DYN_DEC_S)) return;  // decide every quarter second
     // frame times: median, and the mean without the outliers (single CPU-side spikes)
     int N = g_dyn_n;
@@ -513,8 +529,32 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
         nlate_h += g_hold_dt > 0 && sorted[i] >= DYN_HOLD_LATE * g_hold_dt;
     }
     bool gpu = g_dyn_gpu_n >= N / 2;
-    double avg_dt = kept / nkept, G = gpu ? g_dyn_gpu_sum / g_dyn_gpu_n : -1, W = gpu ? g_dyn_win_sum / g_dyn_gpu_n : 0;
-    double avg_gpu = gpu ? G + W : -1;
+    double G = -1, W = 0;
+    if (gpu) {  // average without a single compile / load GPU spike (over 3x the median sample)
+        int M = g_dyn_gpu_n > DYN_NMAX ? DYN_NMAX : g_dyn_gpu_n;
+        double tot[DYN_NMAX];
+        for (int i = 0; i < M; i++) tot[i] = g_dyn_gpu_s[i] + g_dyn_win_s[i];
+        qsort(tot, M, sizeof *tot, cmp_double);
+        double med_g = tot[(M - 1) / 2], sg = 0, sw = 0;
+        int nk = 0;
+        for (int i = 0; i < M; i++) {
+            double gw = g_dyn_gpu_s[i] + g_dyn_win_s[i];
+            if (med_g > 0 && (gw > 3 * med_g || (gw > 100.0 && med_g < 33.0))) continue;
+            sg += g_dyn_gpu_s[i], sw += g_dyn_win_s[i], nk++;
+        }
+        if (nk) G = sg / nk, W = sw / nk;
+        else gpu = false;
+    }
+    double avg_dt = kept / nkept, avg_gpu = gpu ? G + W : -1;
+    // Frame generation active: each game frame also pays for its in-between image(s), replay and compose. Scale the
+    // predicted game-side cost by the mid's share so raises and the 30 fps budget see real + mid + window GPU work.
+    double mid_scale = 1.0, mid_ms = 0;
+    if (gpu && interp_wanted() == INTERP_ON && interp_last_mids() > 0) {
+        mid_ms = interp_image_gpu_ms();
+        if (mid_ms <= 0.1) mid_ms = G;  // (not measured yet: assume the mid costs as much as the real frame)
+        mid_scale = 1.0 + mid_ms / fmax(G, 0.1);
+    }
+    double eff_gpu = gpu ? G * mid_scale + W : -1;  // G + W + mid_ms when frame generation is active
     int spikes = N - nkept;
     g_dyn_gpu_sum = g_dyn_win_sum = 0;
     g_dyn_n = g_dyn_gpu_n = 0;
@@ -554,7 +594,9 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
     // a paced GPU in a hold at 30 (see g_h_ceil): by lateness at the hold's cadence, not G + W
     bool paced_hold = gpu && g_paced && g_hold_dt > 0 && hold_vsyncs() == 2;
     extern bool pace_is_slow(void);
-    bool pacer_hold = gpu && g_hold_dt == 0 && !t30 && pace_is_slow();  // (see g_pace_hold_at)
+    bool pacer_slow = pace_is_slow();
+    bool pacer_hold = gpu && g_hold_dt == 0 && !t30 && pacer_slow;  // (see g_pace_hold_at)
+    bool held30 = t30 || pacer_slow;  // (the pacer's CPU hold is a 30 fps mode too: 33.3 ms frames)
     // the CPU's late frames (pace.c "Resolution first": the game thread's or the render thread's CPU time over a frame in
     // DYN_CPU_FRAMES of the pacer's last 60): not the GPU's load - no step down, held or not, and no probe for 60 from the
     // pacer's hold of them (a 20 ms game thread stepped a paced GPU 1.00 -> 0.80 before the pacer's hold, and each probe
@@ -688,6 +730,7 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
             if (g_pc_ok_f >= g_dyn - 1e-6) g_pc_ok_at = now;
         }
         if (g_hold_dt > 0) budget = g_hold_dt * 0.87;
+        else if (held30) budget = (2 * 1000 / 60.0) * 0.87;  // (the pacer holds 30: a 33.3 ms frame, ~29 ms GPU)
         // Target 30: the frames themselves must come every 33.3 ms. G + W fitting the hold's budget isn't enough where the
         // CPU's part of a frame doesn't overlap the GPU's (Retroid Pocket 5, Mabe Village, the runtime built -O0: G + W 19
         // ms at 1.00 under a 29 ms budget, frames every 39-50 ms). Frames slower than the hold with the GPU a real part of
@@ -754,7 +797,7 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
         }
         // a probe met 60: two decisions in a row (one could be the game's own frames before its 30 fps mode ends). One from
         // the pacer's hold: the frames on time (G + W may read over the budget on a paced GPU with the frames on time)
-        bool met60 = g_pace_probe ? !pacer_hold && nlate <= 1 && avg_dt < 20 : avg_gpu <= DYN_BUDGET && avg_dt < 20;
+        bool met60 = g_pace_probe ? !pacer_hold && nlate <= 1 && avg_dt < 20 : eff_gpu <= DYN_BUDGET && avg_dt < 20;
         g_probe_good = g_probing && g_hold_dt == 0 && met60 ? g_probe_good + 1 : 0;
         if (g_probe_good >= 4 || (g_pace_probe && !pacer_hold && now - g_probe_start >= 8.0))  // (not held again in 8 s: met)
             g_probing = g_pace_probe = false, g_probe_good = 0, g_probe_ok_at = now, g_probe_wait = 10.0;
@@ -786,7 +829,7 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
         }
         g_chk_from = -1;
     }
-    bool slow = gpu ? avg_gpu > budget : avg_dt > 17.4;
+    bool slow = gpu ? eff_gpu > budget : avg_dt > 17.4;
     // paced (see g_paced): the GPU's time is near the budget at any factor; late frames with the GPU busy are what count.
     // Late frames a run of them, not one: a GPU too slow for the factor makes many frames late, a hitch (the CPU's, a
     // stream-in) one now and then - and with the GPU always ~90% busy here each of those read as the GPU's. On a Retroid
@@ -801,14 +844,14 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
     bool no_late = pacer_hold || (g_pace_probe && now - g_probe_start < 1.0);
     memmove(late_hist + 1, late_hist, 3 * sizeof *late_hist), late_hist[0] = no_late || g_hold_dt > 0 ? 0 : nlate;  // (held: 33 ms frames aren't late)
     int late4 = late_hist[0] + late_hist[1] + late_hist[2] + late_hist[3];
-    if (paced) slow = !no_late && ((nlate >= 2 && nlate * 6 >= N) || (nlate >= 1 && late4 >= 3)) && avg_gpu > 0.8 * budget;
+    if (paced) slow = !no_late && ((nlate >= 2 && nlate * 6 >= N) || (nlate >= 1 && late4 >= 3)) && eff_gpu > 0.8 * budget;
     // the hold's own: late at its cadence (see g_h_ceil), the same votes
     memmove(g_h_late_hist + 1, g_h_late_hist, 3 * sizeof *g_h_late_hist), g_h_late_hist[0] = g_hold_dt > 0 ? nlate_h : 0;
     int late4_h = g_h_late_hist[0] + g_h_late_hist[1] + g_h_late_hist[2] + g_h_late_hist[3];
     if (paced_hold) slow = (nlate_h >= 2 && nlate_h * 6 >= N) || (nlate_h >= 1 && late4_h >= 3);
     if (cpu_frames) slow = false;  // (the CPU's late frames: see cpu_frames)
     // held, but the frames came slower than the hold's (the display waits one more refresh): over budget too
-    if (gpu && g_hold_dt > 0 && avg_dt > 1.2 * g_hold_dt && avg_gpu > 0.8 * budget) slow = true;
+    if (gpu && g_hold_dt > 0 && avg_dt > 1.2 * g_hold_dt && eff_gpu > 0.8 * budget) slow = true;
     bool hold_wait = hold_up;  // held and over its budget, not yet long enough to act on it (or the hold just stepped up)
     if (gpu && g_hold_dt > 0) {
         g_hold_miss = slow && !hold_up ? g_hold_miss + 1 : 0;
@@ -844,13 +887,13 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
         // (not while the frame pacer holds the game at 30 with G + W inside 60's budget: the frames come every 33 ms for the
         // pacer's reasons - the CPU, the window's image, the GPU's lowered clock - and a lower factor doesn't change that.
         // A Retroid stepped 0.45 -> 0.40 -> 0.33 there with the GPU at 12 ms)
-        bool over = slow || (gpu && !cpu_frames && avg_dt > 20.0 && avg_gpu > (pace_is_slow() ? budget : 0.8 * budget));
+        bool over = slow || (gpu && !cpu_frames && avg_dt > 20.0 && eff_gpu > (pacer_slow ? budget : 0.8 * budget));
         if (over && !slow) slow = true;  // (the steps below go by `slow`)
         g_down_hist = (g_down_hist << 1 | over) & 15;
         memmove(g_down_gw + 1, g_down_gw, 3 * sizeof *g_down_gw);
-        g_down_gw[0] = gpu ? avg_gpu : 0;
+        g_down_gw[0] = gpu ? eff_gpu : 0;
         double mean4 = (g_down_gw[0] + g_down_gw[1] + g_down_gw[2] + g_down_gw[3]) / 4;
-        bool missing = gpu ? avg_gpu > budget / 0.87 : avg_dt > 20.0;
+        bool missing = gpu ? eff_gpu > budget / 0.87 : avg_dt > 20.0;
         g_down_fast_votes = missing ? g_down_fast_votes + 1 : 0;
         // (the mean of the last four: not paced - a paced GPU's G + W reads near the budget at any factor with the frames
         // on time (an iPhone 15 Pro at 1.00: 14.4-14.8 against 14.5), so there one late quarter second stepped it down by
@@ -896,7 +939,8 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
                              // the last second: one half second's peak would overshoot it, and a raise would follow)
             double g2 = g_prev_G > 0 ? (G + g_prev_G) / 2 : G, w2 = g_prev_G > 0 ? (W + g_prev_W) / 2 : W;
             double wd = dyn_w_at(g_dyn - DYN_STEP, w2);  // (from 1.00: the window step under it)
-            down = fmin(down, g_hold_dt > 0 ? dyn_fit(g2, wd, budget * DYN_RAISE_FIT) : dyn_fit(g2 / DYN_UP_FIT, wd, budget));
+            down = fmin(down, (g_hold_dt > 0 || held30) ? dyn_fit(g2 * mid_scale, wd, budget * DYN_RAISE_FIT)
+                                                         : dyn_fit(g2 / DYN_UP_FIT, wd, budget));
             down = fmax(down, g_dyn - DYN_MAX_DOWN);
             // a little over (or target 30's frames a little late): one small step - the next decision a quarter second
             // later takes another if it's still over; far over: straight to where it fits
@@ -904,7 +948,7 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
             // (paced: always one step - the G it would fit is over-read, and the ceiling keeps raises under it; from
             // 1.00 by the G the frames were last on time with, scaled up to 1.00 - the late one is the fallout's, up
             // to 1.4x, and the step it gave was 0.90: as late as 1.00)
-            if (g_t30_limits || avg_gpu <= DYN_DOWN_SMALL * budget || paced || paced_hold) {
+            if (g_t30_limits || eff_gpu <= DYN_DOWN_SMALL * budget || paced || paced_hold) {
                 bool ok = paced && g_pc_ok_f > 0 && now - g_pc_ok_at < 4.0;
                 down = dyn_step_down(ok ? g_pc_ok_g / (g_pc_ok_f * g_pc_ok_f) : g2, w2);
                 // (paced, the frames missing 60 outright - half of them or more a vsync late - at a factor they were on
@@ -1010,10 +1054,11 @@ static void dyn_update(double now, double game_ms, double win_ms, double lines) 
             double w1 = dyn_w_at(1.0, W);
             if (G / (g_dyn * g_dyn) + w1 <= G * (up / g_dyn) * (up / g_dyn) + w_up) up = 1.0, w_up = w1;
         }
-        double g_up = G * (up / g_dyn) * (up / g_dyn);
+        double g_up = G * mid_scale * (up / g_dyn) * (up / g_dyn);  // (with frame generation: game + mid)
         bool fits = !gpu ? avg_dt < 16.9 : paced ? late4 <= 1 && med < 17.2
                   : paced_hold ? late4_h <= 1 && med < 1.03 * g_hold_dt  // (on time at the hold's cadence: see g_h_ceil)
-                  : g_hold_dt > 0 ? g_up + w_up <= budget * DYN_RAISE_FIT : g_up / DYN_UP_FIT + w_up <= budget;
+                  : (g_hold_dt > 0 || held30) ? g_up + w_up <= budget * DYN_RAISE_FIT  // (held at 30: ~29 ms budget, 0.9 fit)
+                  : g_up / DYN_UP_FIT + w_up <= budget;
         // (a decision with spikes - a level loading, a fade, a cutscene starting - says little about the scene ahead:
         // it starts the count over, so a raise doesn't come from a light loading screen)
         g_dyn_good = fits && !spikes ? g_dyn_good + 1 : 0;

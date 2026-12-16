@@ -923,10 +923,22 @@ static void tab_display(void) {
                "resolution, so their edges are sharper. Higher uses more graphics memory. 0.5x is faster with blockier "
                "edges. Off removes them.");
 
-    if (la) opt_section("Experimental");  // (user 2026-11-12)
+#ifdef __APPLE__
+    if (la) opt_section("Experimental");  // (Metal backend has no EoW indirect-args snapshot yet)
     if (la) opt_toggle("Frame Generation", &g_settings.frame_interp, false,
                "Draws extra images between the game's frames for smoother motion, up to your display's refresh rate. On "
                "a 120 Hz display the game shows 120 fps. Some visual glitches are possible.");
+#else
+    opt_section("Experimental");
+    opt_toggle("Frame Generation", &g_settings.frame_interp,
+#ifdef __ORBIS__
+               true,
+#else
+               false,
+#endif
+               "Draws extra images between the game's frames for smoother motion, up to your display's refresh rate. On "
+               "a 60 Hz PS4 TV it turns 30 fps areas into 60 fps. Some visual glitches are possible.");
+#endif
     opt_end();
 }
 

@@ -46,7 +46,7 @@ const char *touch_control_name(int i) {
 }
 
 #if defined(__ORBIS__)
-#define DEF_UPSCALER UPSCALE_BILINEAR
+#define DEF_UPSCALER UPSCALE_FSR1
 #define DEF_RES_MODE RES_Q75
 #else
 #define DEF_UPSCALER UPSCALE_SHARP
@@ -58,11 +58,13 @@ Settings g_settings = {
     .hud_pos = PLAT_TOUCH ? HUD_EDGES : HUD_CENTERED,  // (phones and tablets: as before the setting, clear of the thumbs)
 #if defined(__ORBIS__)
     .res_mode = DEF_RES_MODE,
+    .dyn_res = true,
     .dyn_min = 720,
     .upscaler = DEF_UPSCALER,
     .antialias = AA_FXAA,
     .shadow_quality = SHADOW_DEFAULT,
     .ao_quality = AO_SWITCH,
+    .frame_interp = true,
 #else
     .dyn_min = 540,
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
@@ -232,8 +234,9 @@ void settings_resolve_defaults(bool integrated) {
     if (e && *e) integrated = atoi(e) != 0;
 #if defined(__ORBIS__)
     // On PS4, 1080p gameplay went over the 16.7 ms GPU budget. Auto renders the 3D scene at 75% of the
-    // 1080p output (810p, close to EoW's 792p docked scene), with bilinear upscaling and FXAA.
-    // Keep explicit resolution and upscaling choices, including 1x for a full 1080p scene.
+    // 1080p output (810p, close to EoW's 792p docked scene), with AMD FSR 1 upscaling and FXAA.
+    // Dynamic resolution is on by default (floor 720p), and frame generation is on by default.
+    // Keep explicit resolution, upscaling, dynamic-resolution and frame-generation choices.
     (void)integrated;
     g_gpu_integrated = false;
     g_default_upscaler = DEF_UPSCALER;
@@ -241,9 +244,8 @@ void settings_resolve_defaults(bool integrated) {
     // Show FPS on: the console's own runs are judged by the frame time, and there is no other sign of it on screen (the
     // log's [fps] line is the other way to read it). Only until the player turns it off, which writes the key.
     if (!show_fps_key) g_settings.show_fps = FPS_TOP_LEFT;
-    // A larecomp.ini copied from a PC can say dynamic_resolution = 1 while its resolution is still "auto": that is
-    // not this player's choice, so Dynamic only stays on when the file names the key (dyn_res_key, settings_apply).
-    if (!dyn_res_key) g_settings.dyn_res = false;
+    // Default Dynamic resolution on, unless the file names dynamic_resolution (a saved off/on choice wins).
+    if (!dyn_res_key) g_settings.dyn_res = true;
 #else
     g_gpu_integrated = integrated;
     g_default_upscaler = integrated ? UPSCALE_BILINEAR : UPSCALE_SHARP;
@@ -615,10 +617,10 @@ void settings_load(void) {
     // kept. Report the effective settings once the file is in.
     settings_resolve_defaults(g_gpu_integrated);
     LOG("[settings] PS4 (Jaguar, GCN 1.1): resolution %s (%s; 1x is 1080p native), upscaler %s (%s), anti-aliasing %s, "
-        "shadows %s, ambient occlusion %s, dynamic resolution %s\n", res_name(g_settings.res_mode),
+        "shadows %s, ambient occlusion %s, dynamic resolution %s, frame generation %s\n", res_name(g_settings.res_mode),
         g_settings.res_auto ? "default" : "chosen", ups_name(g_settings.upscaler), g_settings.upscaler_auto ? "default" : "chosen",
         aa_name(g_settings.antialias), shadow_name(g_settings.shadow_quality), ao_name(g_settings.ao_quality),
-        g_settings.dyn_res ? "on" : "off");
+        g_settings.dyn_res ? "on" : "off", g_settings.frame_interp ? "on" : "off");
 #endif
 }
 

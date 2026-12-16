@@ -1746,6 +1746,7 @@ static inline bool ss_need(uint32_t bit, bool same) {
 }
 
 static void vk_end_pass_at(int line);
+static void ip_ind_flush_defer(void);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 
@@ -1761,10 +1762,11 @@ void renderer_texture_destroying(NvnTexture *t) {
     st.rt_dirty = true;
 }
 static void vk_end_pass_at(int line) {
-    if (!in_pass) return;
+    if (!in_pass) { ip_ind_flush_defer(); return; }
     if (prof && line < 4096) prof_end_line[line]++;
     rec_CmdEndRendering(vk_cmd());
     in_pass = false;
+    ip_ind_flush_defer();  // (indirect-args snapshots: copies must be made outside a render pass)
     if (g_debug_frame && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->backend) {
         char path[256];
         static uint64_t debug_pass_frame = ~0ull;
@@ -1811,7 +1813,11 @@ static void begin_pass(void) {
             // Adreno: one submission per list. Turnip on an Adreno 650 hung the GPU (VK_ERROR_DEVICE_LOST) at the
             // opening's bloom passes at 720p (render scale 0.667) with 8-pass chunks, and every submission there ends in
             // a flush and an idle gap: the house at 720p, GPU frame 19.5 -> 17.0 ms (Retroid Pocket 5).
+#ifdef __ORBIS__
+            chunk = e ? atoi(e) : rq_on() && g_vk.props.vendorID != 0x5143 ? (gc_lazy ? 20 : 8) : 0;
+#else
             chunk = e ? atoi(e) : rq_on() && g_vk.props.vendorID != 0x5143 ? 8 : 0;
+#endif
         }
         int c = chunk;
         if (c > 0 && !chunk_env && heap_whole_userptr()) {  // (decided at boot: asked here, not cached before it)
@@ -4498,9 +4504,14 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         }
     }
 #endif
-    if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, size, true), size);
-    if (gc_lazy && si->uses_gmem) gc_scan_pointers((const uint32_t *)(uintptr_t)r.addr, size);
-    return ubo_span(guest_copy(r.addr, size), size);
+    uint64_t csz = size;
+    if (si->cbuf_used[k] > 0 && si->cbuf_used[k] < size) {
+        csz = ((uint64_t)si->cbuf_used[k] + 15ull) & ~15ull;
+        if (csz > size) csz = size;
+    }
+    if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, csz, true), csz);
+    if (gc_lazy && si->uses_gmem) gc_scan_pointers((const uint32_t *)(uintptr_t)r.addr, csz);
+    return ubo_span(guest_copy(r.addr, csz), csz);
 }
 
 // Global memory (shader LDG/STG, maxwell_gmem_base = HEAP_BASE): the guest heap imported as a GPU buffer
@@ -6852,11 +6863,22 @@ void ps4_geo_flush(void) {
 // the frame's own submission is done: before its in-betweens ran). LARECOMP_INTERP_GEO_COPY=0: in place (research).
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, serial; } IvChunk;
 typedef struct { uint64_t addr, size, off; int chunk; } IvRec;
-static IvChunk ivc[64];
+#ifdef __ORBIS__
+#define IV_CHUNKS 12  // (24 MiB max with the 2 MiB chunks)
+#else
+#define IV_CHUNKS 64
+#endif
+static IvChunk ivc[IV_CHUNKS];
 static int nivc, iv_active = -1;
 static IvRec *iv_log;
 static uint32_t iv_n, iv_cap, iv_rp;
 static uint64_t iv_serial = ~0ull, iv_binds, iv_missed;
+#define IV_DEDUPE_N 1024
+static IvRec iv_dedupe[IV_DEDUPE_N];  // (this frame's (addr, size) -> chunk copy already made)
+static uint32_t iv_dedupe_hash(uint64_t addr, uint64_t size) {
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    return (uint32_t)(h ^ (h >> 32)) & (IV_DEDUPE_N - 1);
+}
 static int iv_chunk_for(uint64_t size) {
     uint64_t serial = interp_frame_serial(), done = vk_completed_seq();
     if (iv_active >= 0 && ivc[iv_active].serial == serial && ivc[iv_active].used + size + 256 <= ivc[iv_active].size) return iv_active;
@@ -6865,7 +6887,7 @@ static int iv_chunk_for(uint64_t size) {
             ivc[i].used = 0, ivc[i].serial = serial;
             return iv_active = i;
         }
-    if (nivc == 64) return -1;
+    if (nivc == IV_CHUNKS) return -1;
     IvChunk *c = &ivc[nivc];
     uint64_t want = size > (2u << 20) ? size : (2u << 20);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = want,
@@ -6881,9 +6903,31 @@ static void iv_note(uint64_t addr, uint64_t size) {  // (the frame: a copy for i
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_INTERP_GEO_COPY") || atoi(getenv("LARECOMP_INTERP_GEO_COPY"));
     if (!on || !g_interp_log || g_interp_replaying || !size || size > (1u << 20) || interp_wanted() != INTERP_ON) return;
+#ifdef __ORBIS__
+    if (!plat_guest_committed(addr, size)) return;
+#endif
     extern int nvn_pool_flags_at(uint64_t addr);
     if (size > 65536 && (nvn_pool_flags_at(addr) & 0x13) != 0x12) return;  // (big and cached: a static mesh)
-    if (interp_frame_serial() != iv_serial) iv_serial = interp_frame_serial(), iv_n = 0;
+    if (interp_frame_serial() != iv_serial) {
+        iv_serial = interp_frame_serial(), iv_n = 0;
+        memset(iv_dedupe, 0, sizeof iv_dedupe);
+    }
+    if (iv_n == iv_cap) { iv_cap = iv_cap ? iv_cap * 2 : 1024; iv_log = realloc(iv_log, sizeof *iv_log * iv_cap); }
+    uint32_t h = iv_dedupe_hash(addr, size), empty = IV_DEDUPE_N;
+    for (uint32_t p = 0; p < IV_DEDUPE_N; p++) {
+        uint32_t i = (h + p) & (IV_DEDUPE_N - 1);
+        if (!iv_dedupe[i].size) { empty = i; break; }
+        if (iv_dedupe[i].addr == addr && iv_dedupe[i].size == size) {
+            IvChunk *c = &ivc[iv_dedupe[i].chunk];
+            if (c->serial == iv_serial) {
+                c->seq = vk_pending_seq();
+                iv_log[iv_n++] = iv_dedupe[i];
+                return;
+            }
+            empty = i;
+            break;
+        }
+    }
     int ci = iv_chunk_for(size);
     if (ci < 0) return;
     IvChunk *c = &ivc[ci];
@@ -6891,8 +6935,9 @@ static void iv_note(uint64_t addr, uint64_t size) {  // (the frame: a copy for i
     memcpy(c->ptr + o, (const void *)(uintptr_t)addr, size);
     c->used = o + size;
     c->seq = vk_pending_seq();
-    if (iv_n == iv_cap) { iv_cap = iv_cap ? iv_cap * 2 : 1024; iv_log = realloc(iv_log, sizeof *iv_log * iv_cap); }
-    iv_log[iv_n++] = (IvRec){addr, size, o, ci};
+    IvRec rec = {addr, size, o, ci};
+    if (empty != IV_DEDUPE_N) iv_dedupe[empty] = rec;
+    iv_log[iv_n++] = rec;
 }
 static bool iv_find(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {  // (a replay: the frame's copy)
     if (interp_frame_serial() != iv_serial) return false;
@@ -7179,7 +7224,7 @@ static bool heap_import_at(uint64_t addr, uint64_t need, VkBuffer *buf, VkDevice
     *buf = gmem_buf, *off = (VkDeviceSize)o, *left = gmem_size - o;
     return true;
 }
-// The dispatches recorded since the last flush -> the arguments a draw reads: a compute -> DRAW_INDIRECT dependency for
+// (indirect_gpu) The dispatches recorded since the last flush -> the arguments a draw reads: a compute -> DRAW_INDIRECT dependency for
 // the rest of the batch (cs_since_flush). Emitted before every indirect draw of that batch, so it holds in whichever
 // command buffer the draw lands (begin_pass may submit in chunks).
 static void indirect_barrier(VkCommandBuffer cb) {
@@ -7188,6 +7233,92 @@ static void indirect_barrier(VkCommandBuffer cb) {
                            .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     rec_CmdPipelineBarrier2(cb, &di);
+}
+
+// Frame interpolation: a frame's indirect-draw arguments are read on the GPU from the heap and may be rewritten for the
+// next frame before its in-betweens run, so the logged frame snapshots them on the GPU into a double-buffered device
+// buffer (ping-ponged by frame serial parity so frame N+1 never overwrites frame N's in-flight replay slots).
+// Copies are only recorded outside a render pass: one before a draw that opens its pass, or deferred to the pass's end.
+#define IP_IND_MAX 4096
+#define IP_IND_STRIDE 32u  // (16-byte arrays / 20-byte elements commands, 32-byte aligned slots)
+static VkBuffer ip_ind_buf[2];
+static VmaAllocation ip_ind_mem[2];
+static uint64_t ip_ind_serial = ~0ull;
+static uint32_t ip_ind_n, ip_ind_draws, ip_ind_rp;  // (snapshot slots, logged indirect draws, replay cursor)
+static int32_t ip_ind_rec[IP_IND_MAX];              // (-1: logged draw took CPU path; >=0: snapshot slot index)
+static struct { VkBuffer src; VkDeviceSize src_off, dst_off, size; uint8_t buf_idx; } ip_ind_defer[IP_IND_MAX];
+static uint32_t ip_ind_defer_n;
+static void ip_ind_barrier(VkCommandBuffer cb, bool pre) {
+    VkMemoryBarrier2 mb = pre
+        ? (VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                             .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                             .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT}
+        : (VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                             .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                             .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    rec_CmdPipelineBarrier2(cb, &di);
+}
+static bool ip_ind_ensure(uint8_t idx) {
+    if (ip_ind_buf[idx]) return true;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)IP_IND_MAX * IP_IND_STRIDE,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &ip_ind_buf[idx], &ip_ind_mem[idx], NULL) != VK_SUCCESS) {
+        ip_ind_buf[idx] = VK_NULL_HANDLE;
+        ip_ind_mem[idx] = NULL;
+        return false;
+    }
+    return true;
+}
+static void ip_ind_begin_frame(void) {
+    uint64_t serial = interp_frame_serial();
+    if (ip_ind_serial != serial) {
+        ip_ind_serial = serial;
+        ip_ind_n = 0;
+        ip_ind_draws = 0;
+        ip_ind_defer_n = 0;
+    }
+}
+static int32_t ip_ind_snapshot(const IndirectArgs *ind, uint32_t bytes) {
+    ip_ind_begin_frame();
+    uint8_t idx = (uint8_t)(ip_ind_serial & 1u);
+    if (ip_ind_n >= IP_IND_MAX || !ip_ind_ensure(idx)) return -1;
+    uint32_t slot = ip_ind_n++;
+    VkDeviceSize dst = (VkDeviceSize)slot * IP_IND_STRIDE;
+    if (!in_pass) {
+        VkCommandBuffer cb = vk_cmd();
+        ip_ind_barrier(cb, true);
+        VkBufferCopy cp = {.srcOffset = ind->aoff, .dstOffset = dst, .size = bytes};
+        rec_CmdCopyBuffer(cb, ind->abuf, ip_ind_buf[idx], 1, &cp);
+        ip_ind_barrier(cb, false);
+        return (int32_t)slot;
+    }
+    if (ip_ind_defer_n >= IP_IND_MAX) return -1;
+    ip_ind_defer[ip_ind_defer_n].src = ind->abuf;
+    ip_ind_defer[ip_ind_defer_n].src_off = ind->aoff;
+    ip_ind_defer[ip_ind_defer_n].dst_off = dst;
+    ip_ind_defer[ip_ind_defer_n].size = bytes;
+    ip_ind_defer[ip_ind_defer_n++].buf_idx = idx;
+    return (int32_t)slot;
+}
+static void ip_ind_flush_defer(void) {
+    if (!ip_ind_defer_n) return;
+    VkCommandBuffer cb = vk_cmd();
+    ip_ind_barrier(cb, true);
+    for (uint32_t i = 0; i < ip_ind_defer_n; i++) {
+        VkBuffer dst_buf = ip_ind_buf[ip_ind_defer[i].buf_idx];
+        if (!dst_buf) continue;
+        VkBufferCopy cp = {.srcOffset = ip_ind_defer[i].src_off, .dstOffset = ip_ind_defer[i].dst_off,
+                           .size = ip_ind_defer[i].size};
+        rec_CmdCopyBuffer(cb, ip_ind_defer[i].src, dst_buf, 1, &cp);
+    }
+    ip_ind_barrier(cb, false);
+    ip_ind_defer_n = 0;
 }
 
 static int g_cs_n;  // (compute program table below)
@@ -7270,6 +7401,18 @@ void vk_exec_reset(void) {
 #endif
     vc_epoch++;
     snap_reset();  // (overlap: the storage copies' ring follows the heap, decided again once it is set up)
+    for (int i = 0; i < nivc; i++)
+        if (ivc[i].buf) vmaDestroyBuffer(g_vk.vma, ivc[i].buf, ivc[i].mem);
+    memset(ivc, 0, sizeof ivc);
+    nivc = 0; iv_active = -1; iv_n = 0; iv_rp = 0; iv_serial = ~0ull;
+    memset(iv_dedupe, 0, sizeof iv_dedupe);
+    for (int i = 0; i < 2; i++) {
+        if (ip_ind_buf[i]) vmaDestroyBuffer(g_vk.vma, ip_ind_buf[i], ip_ind_mem[i]);
+        ip_ind_buf[i] = VK_NULL_HANDLE;
+        ip_ind_mem[i] = NULL;
+    }
+    ip_ind_serial = ~0ull; ip_ind_n = 0; ip_ind_draws = 0; ip_ind_rp = 0; ip_ind_defer_n = 0;
+    interp_reset();
     st_defaults();
 }
 
@@ -8283,30 +8426,38 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 #else
 #define IND_FAIL(why, ctr) do { indirect_why = (why); return false; } while (0)
 #endif
-static bool indirect_draw_begin(const CmdRec *r, const CmdRec *d, IndirectArgs *ind) {
+static bool indirect_draw_begin(const CmdRec *r, const CmdRec *d, IndirectArgs *ind, int32_t replay_slot) {
     indirect_why = NULL;
     indirect_win = 0;
     if (!indirect_gpu()) IND_FAIL("off (LARECOMP_INDIRECT_GPU)", other);
     if (!gwp_on()) IND_FAIL("no dispatch-results tracking (LARECOMP_VK_GW_WAIT)", other);
-    if (g_interp_replaying || g_interp_log) IND_FAIL("frame interpolation", other);
     if (!indirect_cache_ok()) IND_FAIL("non-coherent heap, CPU cache maintenance", other);
     const bool indexed = r->op == CMD_DRAW_ELEMENTS_INDIRECT;
     uint64_t args = indexed ? r->x[3] : r->x[1];
     uint64_t ib = indexed ? r->x[2] : 0;
+    if (g_interp_replaying) {
+        // (frame interpolation) Use the exact snapshot slot recorded for this draw index in the logged frame.
+        uint8_t idx = (uint8_t)(ip_ind_serial & 1u);
+        if (replay_slot < 0 || ip_ind_buf[idx] == VK_NULL_HANDLE || ip_ind_serial != interp_frame_serial())
+            IND_FAIL("frame interpolation snapshot", other);
+        ind->abuf = ip_ind_buf[idx];
+        ind->aoff = (VkDeviceSize)(uint32_t)replay_slot * IP_IND_STRIDE;
+    } else {
 #ifdef __ORBIS__
-    if (args < HEAP_BASE || args >= GUEST_STACK_BASE || (args & 3) ||
-        (indexed ? 20ull : 16ull) > GUEST_STACK_BASE - args)
-        IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
+        if (args < HEAP_BASE || args >= GUEST_STACK_BASE || (args & 3) ||
+            (indexed ? 20ull : 16ull) > GUEST_STACK_BASE - args)
+            IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
 #else
-    if (args < HEAP_BASE || (args & 3) || args - HEAP_BASE + (indexed ? 20 : 16) > HEAP_MAX)
-        IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
+        if (args < HEAP_BASE || (args & 3) || args - HEAP_BASE + (indexed ? 20 : 16) > HEAP_MAX)
+            IND_FAIL("arguments outside the heap (or 4-byte alignment)", args);
 #endif
+    }
     VkPrimitiveTopology topo;
     uint8_t cls;
     if (!topology((uint32_t)d->x[0], &topo, &cls))  // (an expanded topology: its counts are the CPU's)
         IND_FAIL("topology expanded on the CPU", other);
     uint64_t left;
-    if (!heap_import_at(args, indexed ? 20 : 16, &ind->abuf, &ind->aoff, &left))
+    if (!g_interp_replaying && !heap_import_at(args, indexed ? 20 : 16, &ind->abuf, &ind->aoff, &left))
         IND_FAIL("arguments not inside one imported range", args);
     if (indexed) {
         uint32_t isz = r->x[1] == 1 ? 2 : r->x[1] == 2 ? 4 : 0;
@@ -8830,11 +8981,17 @@ static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind) {
         if (kmask < 0) kmask = getenv("LARECOMP_INTERP_KEY") ? atoi(getenv("LARECOMP_INTERP_KEY")) : 37;
         uint64_t args[7];
         memcpy(args, r->x, sizeof args);
-        if (indexed && !(kmask & 2)) args[3] = 0;
+        if (ind) {  // (indirect draws: the GPU's counts are the same in the logged frame and its replay)
+            if (!indexed) args[1] = 0;
+            for (int i = 2; i < 7; i++) args[i] = 0;
+        } else if (indexed && !(kmask & 2)) {
+            args[3] = 0;
+        }
         NvnTexture *kt = st.rt.ncolor ? st.rt.color[0] : st.rt.depth;
         uint64_t key = (kmask & 1) ? hmix(1469598103934665603ull, args, sizeof args) : 1469598103934665603ull;
+        uint64_t vb0 = (kmask & 8) ? (ind ? hmix(st.vbuf[0].addr, &st.vbuf[0].size, sizeof st.vbuf[0].size) : st.vbuf[0].addr) : 0;
         uint64_t ids[5] = {(kmask & 4) ? st.program->stages[0].code_addr : 0, (kmask & 4) ? st.program->stages[1].code_addr : 0,
-                           (kmask & 8) ? st.vbuf[0].addr : 0, (kmask & 16) ? (uint64_t)(uintptr_t)kt : 0,
+                           vb0, (kmask & 16) ? (uint64_t)(uintptr_t)kt : 0,
                            (kmask & 32) && kt ? (uint64_t)kt->format << 32 | (st.rt.ncolor ? 0 : 1u << 31) | (kt->height ? kt->width * 16 / kt->height : 0) : 0};
         interp_draw(hmix(key, ids, sizeof ids), st.rt.ncolor == 0);
     }
@@ -10690,7 +10847,29 @@ static void exec_list(uint64_t handle, int depth) {
             {
                 static int on = -1, n;
                 if (on < 0) on = getenv("LARECOMP_LOG_INDIRECT") != NULL;
-                if (indirect_draw_begin(r, &d, &ind)) {
+                int32_t replay_slot = -1;
+                if (g_interp_replaying) {
+                    if (ip_ind_serial == interp_frame_serial() && ip_ind_rp < ip_ind_draws)
+                        replay_slot = ip_ind_rec[ip_ind_rp];
+                    ip_ind_rp++;  // (always advance 1:1 with logged indirect draws so slots never shift)
+                }
+                bool gpu_ok = indirect_draw_begin(r, &d, &ind, replay_slot);
+                if (gpu_ok && g_interp_log && !g_interp_replaying) {
+                    ip_ind_begin_frame();
+                    uint32_t bytes = r->op == CMD_DRAW_ELEMENTS_INDIRECT ? (uint32_t)sizeof(VkDrawIndexedIndirectCommand)
+                                                                         : (uint32_t)sizeof(VkDrawIndirectCommand);
+                    int32_t slot = ip_ind_draws < IP_IND_MAX ? ip_ind_snapshot(&ind, bytes) : -1;
+                    if (slot >= 0) {
+                        ip_ind_rec[ip_ind_draws++] = slot;
+                    } else {
+                        if (ip_ind_draws < IP_IND_MAX) ip_ind_rec[ip_ind_draws++] = -1;
+                        gpu_ok = false;  // (snapshot full/failed: match replay by falling back to CPU flush path)
+                    }
+                } else if (!gpu_ok && g_interp_log && !g_interp_replaying) {
+                    ip_ind_begin_frame();
+                    if (ip_ind_draws < IP_IND_MAX) ip_ind_rec[ip_ind_draws++] = -1;
+                }
+                if (gpu_ok) {
                     if (on && n++ < 40)
                         LOG("[indirect] GPU: args %llx, index window %llu bytes%s (frame %llu)\n", (unsigned long long)args,
                             (unsigned long long)indirect_win, indirect_win ? "" : " (arrays)",
@@ -10870,6 +11049,7 @@ void renderer_interp_replay(void) {
     st = st_frame_begin;
     g_interp_log = true;
     iv_rp = 0;
+    ip_ind_rp = 0;
     interp_replay_begin();
     for (uint32_t i = 0; i < n; i++) exec_list(h[i], 0);
     vk_end_pass();

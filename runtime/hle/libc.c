@@ -36,15 +36,24 @@ void hle_memcmp(Cpu *c) {
 void hle_bcmp(Cpu *c) { c->x[0] = memcmp(P(0), P(1), c->x[2]) != 0; }
 void hle_strlen(Cpu *c) { c->x[0] = strlen((const char *)P(0)); }
 void hle_strcmp(Cpu *c) {
+#ifdef __ORBIS__
+    // (OpenOrbis libc is musl: strcmp/strncmp return the unsigned-char difference the SDK's do)
+    c->x[0] = (uint64_t)(int64_t)strcmp((const char *)P(0), (const char *)P(1));
+#else
     const uint8_t *a = CP(0), *b = CP(1);
     while (*a && *a == *b) a++, b++;
     c->x[0] = (uint64_t)((int64_t)*a - (int64_t)*b);
+#endif
 }
 void hle_strncmp(Cpu *c) {
+#ifdef __ORBIS__
+    c->x[0] = (uint64_t)(int64_t)strncmp((const char *)P(0), (const char *)P(1), (size_t)c->x[2]);
+#else
     const uint8_t *a = CP(0), *b = CP(1);
     uint64_t n = c->x[2];
     if (!n) { c->x[0] = 0; return; }
     while (--n && *a && *a == *b) a++, b++;
     c->x[0] = (uint64_t)((int64_t)*a - (int64_t)*b);
+#endif
 }
 void hle_memchr(Cpu *c) { c->x[0] = (uint64_t)(uintptr_t)memchr(P(0), (int)(uint8_t)c->x[1], c->x[2]); }

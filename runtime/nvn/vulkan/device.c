@@ -28,6 +28,7 @@
 #ifdef __ANDROID__
 #include <sys/sysinfo.h>  // (android_import_ram_ok)
 #endif
+extern bool pace_target_30(void);  // (pace.c)
 
 VkG g_vk;
 static SDL_Window *window;
@@ -1246,6 +1247,7 @@ static bool recreate_surface(void) {
 #endif
 
 static void recreate_swapchain(void) {
+    interp_force_cut();  // (swapchain recreation is a cut)
     rec_wait_idle();  // (every queued present and submission made: the queue is idle for the wait)
 #ifdef __ORBIS__
     rq_watch("vkDeviceWaitIdle (swapchain recreation)", 0);
@@ -1708,11 +1710,25 @@ static uint64_t ip_last_present;
 enum { IP_NOT_ALLOWED, IP_LOCKED, IP_NO_HOLD, IP_NOT_PREPARED, IP_CAPPED, IP_NO_BLEND, IP_NO_GPU, IP_NREASONS };
 static uint64_t ip_presents, ip_gaps, ip_overslept, ip_not_made[IP_NREASONS];
 static double ip_gap_max;
+// The display's refresh rate (LARECOMP_INTERP_HZ overrides it for tests).
+static double ip_display_hz(void) {
+    SDL_DisplayID did = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode *dm = did ? SDL_GetCurrentDisplayMode(did) : NULL;
+    double hz = dm && dm->refresh_rate > 1 ? dm->refresh_rate : 60;
+    const char *e = getenv("LARECOMP_INTERP_HZ");
+    double env = e ? atof(e) : 0;
+    return env > 0 ? env : hz;
+}
 static void ip_space(void) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_INTERP_SPACING") || atoi(getenv("LARECOMP_INTERP_SPACING"));
     uint64_t now = plat_now_ns();
+#ifdef __ORBIS__
+    // Orbis VideoOut FIFO already paces flips to exact 60 Hz vblanks; a delay here would double-sleep.
+    if (on && sc_mode != VK_PRESENT_MODE_FIFO_KHR && ip_hz > 0 && ip_last_present) {
+#else
     if (on && ip_hz > 0 && ip_last_present) {
+#endif
         uint64_t target = ip_last_present + (uint64_t)(0.97e9 / ip_hz);
         if (now < target && target - now < 50000000ull) {
             WAITING(SDL_DelayPrecise(target - now));
@@ -1774,7 +1790,8 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
     // The refresh rate the window's presents really get: the display's own (SDL), unless the frames with in-betweens
     // showed fewer - a virtual display (Parsec: 120 Hz reported, presents paced at 60) held each image two refreshes
     // and the game fell to its 30 fps mode. Learned from those frames, kept while the display reports the same rate.
-    // In-betweens only from 100 Hz: never at the cost of the game's own 60.
+    // In-betweens from 100 Hz, and one at 50-99 Hz while the game is held in its 30 fps mode: never at the cost of
+    // the game's own 60.
     // (gameplay only, three 30-frame checks in a row, each steady - no frame over 1.5x the check's average: a movie's,
     // a load's or a resolution change's hitches aren't the display. A cap is tried again after 10 s of the game at its
     // 60 - 20 s, 40 s... up to 5 min each time it comes back: an 8x resolution scale's slow frames learned 61 Hz once,
@@ -1819,7 +1836,11 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
     if (hz_env <= 0 && hz_cap > 0 && hz_cap < hz) hz = hz_cap;
     // (counted for the game's own 60, not the measured interval: a game slowed to its 30 fps mode got more in-betweens,
     // which held it at 30)
-    int mids = hz >= 100 ? (int)lround(hz / 60.0) - 1 : 0;
+    // On a 60 Hz display: one in-between while the game is held in its 30 fps mode (or the 30 fps target).
+    int mids;
+    if (hz >= 100) mids = (int)lround(hz / 60.0) - 1;
+    else if (hz >= 50 && (pace_is_slow() || pace_target_30())) mids = 1;
+    else mids = 0;
     if (mids > 3) mids = 3;
     ip_rate = hz;
     if (mids < 1) { ip_not_made[IP_CAPPED] += hz_cap > 0; mids_last = 0; ip_hz = 0; return 0; }
@@ -1831,22 +1852,24 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
     int allowed = interp_gpu_allowed(mids, interval_ns / 1e6);
     for (int m = allowed; m < mids; m++) interp_note_no_gpu();
     if (allowed < 1) { ip_not_made[IP_NO_GPU]++; ip_hz = 0; return 0; }
-    ip_hz = hz * (allowed + 1) / (mids + 1);  // (presents spaced for the images made)
+    if (hz < 100 && mids == 1) ip_hz = hz;
+    else ip_hz = hz * (allowed + 1) / (mids + 1);  // (presents spaced for the images made)
     if (!interp_replays_allowed(frame, total_frames, now)) { ip_not_made[IP_NOT_ALLOWED]++; return 0; }
-    if (!interp_replay_lock()) { ip_not_made[IP_LOCKED]++; return 0; }
     int made = 0;
+    bool locked_fail = false;
     if (ip_hold(b, false)) {
         extern void renderer_interp_replay(void);
         for (int m = 1; m <= allowed; m++) {
             if (!interp_prepare((float)m / (float)(allowed + 1))) break;
+            if (!interp_replay_lock()) { ip_not_made[IP_LOCKED]++; locked_fail = true; break; }
             renderer_interp_replay();
+            interp_replay_unlock();
             ip_present_mid(b);
             made++;
         }
         ip_hold(b, true);
-        if (!made) ip_not_made[IP_NOT_PREPARED]++;
+        if (!made && !locked_fail) ip_not_made[IP_NOT_PREPARED]++;
     } else ip_not_made[IP_NO_HOLD]++;
-    interp_replay_unlock();
     return made;
 }
 
@@ -1877,15 +1900,28 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
                 ip_presents = ip_gaps = ip_overslept = 0, ip_gap_max = 0;
                 memset(ip_not_made, 0, sizeof ip_not_made);
             }
-            bool blend = interp_frame_end(want != INTERP_OFF);
+            bool need_log = want == INTERP_MEASURE ||
+                            (want == INTERP_ON && (pace_is_slow() || pace_target_30() || ip_display_hz() >= 100));
+            bool blend = interp_frame_end(need_log);
             if (want == INTERP_ON) {
-                if (blend) interp_note_images(ip_mids(b, frame));
-                else ip_not_made[IP_NO_BLEND]++, interp_note_images(0);
+                if (blend) {
+                    int shown = ip_mids(b, frame);
+                    interp_note_mids(shown);
+                    interp_note_images(shown);
+                } else {
+                    ip_not_made[IP_NO_BLEND]++;
+                    interp_note_mids(0);
+                    interp_note_images(0);
+                }
+            } else {
+                interp_note_mids(0);
             }
             interp_frame_rotate();
             if (want != INTERP_OFF) interp_log_stats();
             if (want == INTERP_ON) ip_log();
             else ip_restart = true, ip_hz = ip_rate = 0;  // (off: the next on starts fresh)
+        } else {
+            interp_note_mids(0);
         }
     }
     static const float black[4] = {0, 0, 0, 1};
@@ -2110,6 +2146,17 @@ static void present_hooks(void) {
         warp_other_frame(total_frames);
         extern void save_other_frame(uint64_t frame);  // runtime/hle/save_other.c
         save_other_frame(total_frames);
+    }
+    {   // a level change is a cut (frame interpolation)
+        extern const char *game_level_name(void);
+        extern const char *warp_other_current_level(void);
+        static char last_level[64];
+        const char *lv = game_other() ? warp_other_current_level() : game_level_name();
+        if (!lv) lv = "";
+        if (strncmp(lv, last_level, sizeof last_level - 1) != 0) {
+            snprintf(last_level, sizeof last_level, "%s", lv);
+            interp_force_cut();  // (level change is a cut)
+        }
     }
     static long debug_at = -1;
     if (debug_at < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAME"); debug_at = e ? atol(e) : 0; }
