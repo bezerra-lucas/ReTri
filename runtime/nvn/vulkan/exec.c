@@ -66,6 +66,13 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 static uint64_t stat_list_cpu_ns;
 static uint64_t stat_index_bytes, stat_vertex_bytes, stat_descriptor_bytes, stat_image_copy_bytes;
 static uint64_t stat_uniform_copies, stat_uniform_waits, stat_uniform_wait_ns;
+static int ps4_geo_n;  // (lazy geometry-cache slots allocated: max 96 MiB)
+static uint64_t stat_geo_hits, stat_geo_misses, stat_geo_copied_bytes;
+static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off);
+void ps4_geo_flush(void);
+static bool gwp_inplace_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);
+static bool ps4_ubo_inplace_on(void);
+static bool ps4_ubo_overlaps_gpu(uint64_t addr, uint64_t size);
 #ifdef RETRI_PS4_CONTIGUOUS_VERTEX_HEAP
 static uint64_t stat_vertex_heap_tries, stat_vertex_heap_hits;
 #endif
@@ -574,6 +581,9 @@ static void vk_barrier_ex(VkCommandBuffer cb, bool pass_start) {
 
 static void ring_retire(void);
 void vc_flush(void);
+#ifdef __ORBIS__
+void ps4_geo_flush(void);
+#endif
 
 // ---- LARECOMP_GPUPROF_AT=<frame>: GPU time per pass / dispatch / copy of that frame, logged as "[gpuprof]".
 // A timestamp (ALL_COMMANDS: after everything before it) at each mark; a row = the work since the previous mark.
@@ -657,6 +667,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     VkCommandBufferSubmitInfo cbs[2];
     int n = 0;
     vc_flush();
+#ifdef __ORBIS__
+    ps4_geo_flush();
+#endif
     if (s->upload_begun) {
         vk_full_barrier(s->upload);  // uploads complete before anything in the main buffer reads them
         rec_EndCommandBuffer(s->upload);
@@ -710,7 +723,7 @@ static bool cs_since_flush;  // (exec_list, render thread) a compute dispatch wa
 // (the likely cause of the darker interiors on Vulkan, a shop's doorway light missing). A draw or dispatch reading one of these
 // ranges as uniforms first waits for the GPU (gwp_wait), so its copy has the results, as renderer.m's in-place reads.
 // Full: every uniform read waits once. LARECOMP_VK_GW_WAIT=0: off (copied as before).
-#define GWP_N 64
+#define GWP_N 1024
 #define GWP_MIN 0x480
 static struct { uint64_t addr, size; } gwp[GWP_N];
 static int ngwp;
@@ -726,7 +739,7 @@ static bool gwp_on(void) {
 // ~5 ms a frame on a Retroid Pocket 5, Adreno 650, in a shop: 23.6 against 18.8 ms). The copy keeps the address's
 // offset within 256 bytes, so a bind at a 256-byte boundary stays aligned. Where no copy could be made (the lazy heap
 // chunks) the wait above stays. LARECOMP_VK_GW_COPY=0: always the wait.
-#define GWC_N 256
+#define GWC_N 1024
 // A copy is good for the submission it was recorded in only (and the next one after begin_pass's chunk submit:
 // gwc_carry): its ring chunk is recycled once that submission is done (vk_transient; a later bind doesn't hold the
 // chunk), and by then the game's CPU may have rewritten the range. Kept
@@ -1344,6 +1357,11 @@ const char *renderer_stats(void) {
              (unsigned long long)stat_uniform_copies, (unsigned long long)stat_uniform_waits, stat_uniform_wait_ns / 1e6);
     stat_uniform_copies = stat_uniform_waits = stat_uniform_wait_ns = 0;
     stats_len = strlen(stats_text);
+    snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", geo cache: geo_hits %llu, geo_misses %llu, geo_slots %d, geo_copied_mb %.1f",
+             (unsigned long long)stat_geo_hits, (unsigned long long)stat_geo_misses, ps4_geo_n,
+             stat_geo_copied_bytes / 1048576.0);
+    stat_geo_hits = stat_geo_misses = stat_geo_copied_bytes = 0;
+    stats_len = strlen(stats_text);
     snprintf(stats_text + stats_len, sizeof stats_text - stats_len, ", indirect draws: %llu on the GPU, %llu through the flush",
              (unsigned long long)stat_indirect_gpu, (unsigned long long)stat_indirect_flush);
     stat_indirect_gpu = stat_indirect_flush = 0;
@@ -1535,9 +1553,9 @@ void vk_exec_init(void) {
     gmem_chunk_shift();
 #ifdef __ORBIS__
     // The heap is imported in 16 MiB chunks on PS4 (host_import); its page write tracking (platform/ps4.c) is what lets
-    // the vertex cache keep a range across two imports in one buffer instead of copying it every frame, and the texture
-    // upload checks reuse what the game didn't write. Started before the render thread, so a look never races it.
-    plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);
+    // the geometry cache keep out-of-heap geometry pools (and ranges across imports), and the texture upload checks
+    // reuse what the game didn't write. Started before the render thread, so a look never races it.
+    plat_soft_write_tracking(GUEST_LO, GUEST_HI);
 #endif
     // The branch stacks' form (shader.h maxwell_glsl_stack_vars): variables on Intel, arrays elsewhere (Mali's
     // build of the variables form never finished, #526). LARECOMP_VK_STACK_ARRAYS=1 / =0 overrides. The caches key on
@@ -4277,6 +4295,26 @@ static bool rift_rows_on(void) {
     if (on < 0) on = game_other() && !getenv("LARECOMP_RIFT_ROWS_OFF");
     return on;
 }
+#ifdef __ORBIS__
+// Lazy heap chunks: uniform-buffer pointer scan (imports chunks a shader reaches through pointers), memoized per
+// submission / range / heap size. The UBO itself is bound in place (zero flush) when it overlaps GPU-written data.
+static void cbuf_gmem_scan(uint64_t addr, uint64_t size, bool scan_once) {
+    if (!scan_once) {
+        if (gc_scan_needed()) gc_scan_pointers((const uint32_t *)(uintptr_t)addr, size);
+        return;
+    }
+    uint64_t heap = gmem_heap_size(), seq = vk_pending_seq();
+    uint32_t cgen = gcopy_gen, ggen = gc_gen;
+    static struct { uint64_t addr, size, seq, heap; uint32_t cgen, ggen; } memo[64];
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & 63;
+    if (memo[slot].seq == seq && memo[slot].cgen == cgen && memo[slot].ggen == ggen &&
+        memo[slot].addr == addr && memo[slot].size == size && memo[slot].heap == heap) return;
+    if (gc_scan_needed()) gc_scan_pointers((const uint32_t *)(uintptr_t)addr, size);
+    memo[slot].addr = addr; memo[slot].size = size; memo[slot].seq = seq; memo[slot].heap = heap;
+    memo[slot].cgen = cgen; memo[slot].ggen = ggen;
+}
+#endif
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
@@ -4437,6 +4475,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                              (unsigned long long)r.addr, (unsigned long long)size); }
         return gb;
     }
+#ifdef __ORBIS__
+    // Structural in-place binding (Metal parity): a UBO overlapping dispatching-written ranges (or the GPU-written
+    // table) stays in the heap import; no copy, no flush wait. Pointer-bearing lazy-chunk uniforms are still scanned.
+    if (ps4_ubo_inplace_on() && ps4_ubo_overlaps_gpu(r.addr, size)) {
+        VkDescriptorBufferInfo ib;
+        if (gwp_inplace_ubo(r.addr, size, &ib)) {
+            if (gc_lazy && si->uses_gmem) cbuf_gmem_scan(r.addr, size, scan_once);
+            return ib;
+        }
+    }
+#endif
     if (gc_lazy && si->uses_gmem && scan_once) return ubo_span(guest_copy_ex(r.addr, size, true), size);
     if (gc_lazy && si->uses_gmem) gc_scan_pointers((const uint32_t *)(uintptr_t)r.addr, size);
     return ubo_span(guest_copy(r.addr, size), size);
@@ -4472,6 +4521,7 @@ static VkResult host_import_ptr(void *host, uint64_t size, VkBuffer *out_buf, Vk
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |  // (exec.c PS4 in-place UBOs)
                                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |  // (exec.c indirect_gpu: a draw's arguments)
                                       (bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
     VkBuffer buf;
@@ -4696,6 +4746,7 @@ static bool guest_heap_dmabuf_try(void) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |  // (exec.c PS4 in-place UBOs)
                                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};  // (exec.c indirect_gpu: a draw's arguments)
     const char *pe = getenv("LARECOMP_VK_HEAP_PLACED");
     bool placed = g_vk.map_placed && (!pe || atoi(pe));
@@ -4884,7 +4935,7 @@ void backend_guest_heap_prepare(void) {
     // vertex cache serves the ranges across imported chunks (the copies), and the texture upload checks reuse what the
     // game didn't write.
     gmem_userptr = false;
-    plat_soft_write_tracking(HEAP_BASE, HEAP_BASE + HEAP_MAX);
+    plat_soft_write_tracking(GUEST_LO, GUEST_HI);
     return;
 #else
     gmem_userptr = true;
@@ -6008,9 +6059,24 @@ static void gmir_reset(void) {
 // Pages the GPU writes itself (a compute dispatch's copy-back, gfast_finish) are never cached: draws over them read the
 // heap in place as before, and so does everything when the OS gives no write tracking. LARECOMP_VK_VCACHE=0: off.
 #define VC_PAGE 4096ull
+#ifdef __ORBIS__
+// The PS4 page tables cover the whole guest window: out-of-heap geometry pools (e.g. 0x40c...) and GPU-written
+// ranges outside the heap need the same per-page generations / GPU bits as the heap.
+#define PT_LO GUEST_LO
+#define PT_HI GUEST_HI
+#define PT_PAGES ((uint64_t)(GUEST_SIZE / VC_PAGE))
+#else
+#define PT_LO HEAP_BASE
+#define PT_HI (HEAP_BASE + HEAP_MAX)
+#define PT_PAGES ((uint64_t)(HEAP_MAX / VC_PAGE))
+#endif
 #define VC_TAB 8192                   // entries (open addressing)
 #define VC_MAX_RANGE (64ull << 20)    // larger bound ranges: read in place
+#ifdef __ORBIS__
+#define VC_BUDGET 0ull                // (PS4 uses ps4_geo: 96 MiB max; the legacy 768 MiB cache is disabled)
+#else
 #define VC_BUDGET (768ull << 20)      // device-local bytes kept; the least recently used go first
+#endif
 typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
 static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
@@ -6055,29 +6121,45 @@ static bool pt_init(void) {
     int n = plat_written_pages(TRACK_PROBE_PAGE, VC_PAGE, &one, 1, &pg);  // (is there write tracking?)
     pt_state = n >= 0 && pg == VC_PAGE;
     if (!pt_state) { LOG("[vk] no page write tracking (%d, page %llu)\n", n, (unsigned long long)pg); return false; }
-    vc_page_gen = calloc(HEAP_MAX / VC_PAGE, sizeof *vc_page_gen);
-    vc_page_gpu = calloc(HEAP_MAX / VC_PAGE, 1);
+    vc_page_gen = calloc(PT_PAGES, sizeof *vc_page_gen);
+    vc_page_gpu = calloc(PT_PAGES, 1);
+    if (!vc_page_gen || !vc_page_gpu) {
+        free(vc_page_gen); free(vc_page_gpu);
+        vc_page_gen = NULL; vc_page_gpu = NULL;
+        pt_state = 0;
+        LOG("[vk] no page write tracking: cannot allocate the page tables (%llu pages)\n", (unsigned long long)PT_PAGES);
+        return false;
+    }
+#ifdef __ORBIS__
+    vc_page_gen[(TRACK_PROBE_PAGE - PT_LO) / VC_PAGE] = ++vc_gen;  // (the probe took this page's tracking)
+#else
     vc_page_gen[0] = ++vc_gen;  // (the probe took page 0's tracking)
+#endif
     return true;
 }
 
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
-// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
+// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the tracked window, or pages the GPU writes).
 // *now: the generation to pass next time.
 // (gpu_unknown: pages the GPU writes answer -1 - the upload checks; the storage write watch asks about the CPU alone)
 static int pages_written(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now, bool gpu_unknown) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
-    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    if (!size || addr < PT_LO || addr - PT_LO + size > PT_HI - PT_LO || !pt_init()) return -1;
+    uint64_t off = addr - PT_LO;
+    uint64_t lo = off & ~(VC_PAGE - 1), hi = (off + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
-    int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
+    int n = plat_written_pages(PT_LO + lo, hi - lo, pages, 4096, &pg);
     if (n < 0) return -1;
     uint32_t g = ++vc_gen;
-    if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
-    else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+    if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < PT_PAGES; p++) vc_page_gen[p] = g;
+    else for (int k = 0; k < n; k++) {
+        if (pages[k] < PT_LO) continue;
+        uint64_t p = (pages[k] - PT_LO) / VC_PAGE;
+        if (p < PT_PAGES) vc_page_gen[p] = g;
+    }
     *now = g;
     int changed = 0;
-    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
+    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && p < PT_PAGES; p++) {
         if (gpu_unknown && vc_page_gpu[p]) return -1;
         if (vc_page_gen[p] > since) changed = 1;
     }
@@ -6089,16 +6171,20 @@ static int pages_cpu_written(uint64_t addr, uint64_t size, uint32_t since, uint3
 // Pages [addr, addr+size) stamped written after generation `since` by the looks so far (no OS query: the caller just
 // looked at them). 1 yes, 0 no, -1 no tracking.
 static int pages_seen_written(uint64_t addr, uint64_t size, uint32_t since) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
-    for (uint64_t p = (addr - HEAP_BASE) / VC_PAGE; p < (addr - HEAP_BASE + size + VC_PAGE - 1) / VC_PAGE; p++)
+    if (!size || addr < PT_LO || addr - PT_LO + size > PT_HI - PT_LO || !pt_init()) return -1;
+    uint64_t off = addr - PT_LO;
+    for (uint64_t p = off / VC_PAGE; p < (off + size + VC_PAGE - 1) / VC_PAGE && p < PT_PAGES; p++)
         if (vc_page_gen[p] > since) return 1;
     return 0;
 }
 
-// Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
+// Guest pages [lo, hi) written by the GPU: never cached from now on (full guest window on PS4, heap elsewhere).
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
-    if (!pt_init()) return;
-    for (uint64_t p = lo / VC_PAGE; p < (hi + VC_PAGE - 1) / VC_PAGE && p < HEAP_MAX / VC_PAGE; p++) vc_page_gpu[p] = 1;
+    if (!pt_init() || hi <= lo) return;
+    if (lo < PT_LO) lo = PT_LO;
+    if (hi > PT_HI) hi = PT_HI;
+    if (hi <= lo) return;
+    for (uint64_t p = (lo - PT_LO) / VC_PAGE; p < (hi - PT_LO + VC_PAGE - 1) / VC_PAGE && p < PT_PAGES; p++) vc_page_gpu[p] = 1;
     vc_epoch++;
 }
 
@@ -6131,12 +6217,19 @@ static void gw_inval_done(uint64_t done) {
 static void vc_mark_sbufs(int stage) {
     for (int i = 0; i < 16; i++) {
         uint64_t a = sbufs(stage)[i].addr, sz = sbufs(stage)[i].size;  // (overlap: the copy, where the shader wrote)
-        if (a >= HEAP_BASE && sz && a - HEAP_BASE < HEAP_MAX) vc_mark_gpu(a - HEAP_BASE, a - HEAP_BASE + sz);
-        if (a >= HEAP_BASE && sz && a - HEAP_BASE < HEAP_MAX && heap_noncoherent()) gw_inval_add(a, sz);
+        if (a >= PT_LO && sz && a - PT_LO < PT_HI - PT_LO) {
+            uint64_t end = sz > PT_HI - a ? PT_HI : a + sz;
+            vc_mark_gpu(a, end);
+            if (heap_noncoherent()) gw_inval_add(a, sz);
+        }
     }
 }
 
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+#ifdef __ORBIS__
+    (void)addr; (void)size; (void)buf; (void)off;
+    return false;  // PS4 uses the fixed 96 MiB ps4_geo cache; never the legacy 768 MiB vcache
+#endif
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE"), *r = getenv("LARECOMP_VTX_REUSE");
         // LARECOMP_VTX_REUSE=0: off. Default: on where the OS gives page write tracking (that is what makes a cached
@@ -6259,6 +6352,183 @@ void vc_flush(void) {
     vc_npend = 0;
 }
 
+#ifdef __ORBIS__
+// ---- PS4 bounded geometry cache (96 x 1 MiB windows, <= 96 MiB payload)
+// EoW allocates its NVN vertex / index pools outside the 2 GiB heap import (e.g. 0x40c...), so guest_direct_ cannot
+// bind them through gc[k] and used to memcpy ~500 MB every 2 s. Each slot holds one 1 MiB-aligned guest window at
+// `slot_off = 64 - rem` (rem = addr & 63), so any bind address (even an unaligned index base) sits at a 64-byte
+// aligned buffer offset `64 + (addr - base - rem)`. Slots are allocated lazily (<= 96), never fatal on OOM, and
+// refreshed at submission time from the pages the CPU wrote since the last flush (plat_written_pages).
+#define PS4_GEO_WIN (1ull << 20)
+#define PS4_GEO_SLOTS 95
+#define PS4_GEO_ALIGN 64ull
+typedef struct {
+    uint64_t base;       // 1 MiB-aligned guest window (0: no slot yet)
+    uint32_t rem;        // addr & (PS4_GEO_ALIGN - 1) at the bind (part of the key)
+    uint32_t gen;        // vc_page_gen last copied
+    uint64_t used_seq;   // last submission that read the slot
+    uint64_t prev_seq;   // prior submission before current pending use (must finish before CPU overwrite)
+    VkBuffer buf;
+    VmaAllocation mem;
+    uint8_t *ptr;        // mapped host pointer
+} Ps4GeoSlot;
+static Ps4GeoSlot ps4_geo[PS4_GEO_SLOTS];
+static bool ps4_geo_refused;
+static int ps4_geo_pend[PS4_GEO_SLOTS];
+static int ps4_geo_npend;
+
+static bool ps4_geo_slot_create(Ps4GeoSlot *e) {
+    if (ps4_geo_refused) return false;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PS4_GEO_WIN + PS4_GEO_ALIGN,
+                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    memset(&info, 0, sizeof info);
+    VkResult r = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, &info);
+    if (r != VK_SUCCESS || !info.pMappedData) {
+        if (r == VK_SUCCESS) vmaDestroyBuffer(g_vk.vma, e->buf, e->mem);
+        memset(e, 0, sizeof *e);
+        ps4_geo_refused = true;
+        LOG("[vk] PS4 geometry cache stopped: buffer allocation failed (%d%s)\n", r, r == VK_SUCCESS ? ", not host-visible" : "");
+        return false;
+    }
+    e->ptr = info.pMappedData;
+    return true;
+}
+
+static bool ps4_geo_get(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    if (!plat_write_tracking_live() || !size || size > PS4_GEO_WIN) { stat_geo_misses++; return false; }
+    if (addr < GUEST_LO) { stat_geo_misses++; return false; }
+    uint64_t base = addr & ~(PS4_GEO_WIN - 1);
+    uint32_t rem = (uint32_t)(addr & (PS4_GEO_ALIGN - 1));
+    uint64_t in_win = addr - base;
+    if (base < GUEST_LO || base >= GUEST_HI || PS4_GEO_WIN > GUEST_HI - base || in_win + size > PS4_GEO_WIN) {
+        stat_geo_misses++;
+        return false;
+    }
+    if (!pt_init()) { stat_geo_misses++; return false; }
+    uint64_t p0 = (base - PT_LO) / VC_PAGE, npages = PS4_GEO_WIN / VC_PAGE;
+    if (p0 + npages > PT_PAGES) { stat_geo_misses++; return false; }
+    for (uint64_t p = 0; p < npages; p++)
+        if (vc_page_gpu[p0 + p]) { stat_geo_misses++; return false; }
+    if (!plat_guest_committed(base, PS4_GEO_WIN)) { stat_geo_misses++; return false; }
+
+    uint64_t pend = vk_pending_seq();
+    int idx = -1;
+    for (int i = 0; i < ps4_geo_n; i++)
+        if (ps4_geo[i].buf && ps4_geo[i].base == base && ps4_geo[i].rem == rem) { idx = i; break; }
+    if (idx < 0) {
+        if (ps4_geo_refused) { stat_geo_misses++; return false; }
+        if (ps4_geo_n < PS4_GEO_SLOTS) {
+            Ps4GeoSlot *e = &ps4_geo[ps4_geo_n];
+            memset(e, 0, sizeof *e);
+            if (!ps4_geo_slot_create(e)) { stat_geo_misses++; return false; }
+            idx = ps4_geo_n++;
+        } else {  // evict the least recently used slot not used by the pending submission
+            for (int i = 0; i < ps4_geo_n; i++) {
+                Ps4GeoSlot *v = &ps4_geo[i];
+                if (!v->buf || v->used_seq >= pend) continue;
+                if (idx < 0 || v->used_seq < ps4_geo[idx].used_seq) idx = i;
+            }
+            if (idx < 0) { stat_geo_misses++; return false; }
+            Ps4GeoSlot *v = &ps4_geo[idx];
+            if (v->used_seq && v->used_seq > vk_completed_seq()) vk_wait_seq(v->used_seq);
+            v->base = 0;
+            v->rem = 0;
+            v->gen = 0;
+            v->used_seq = 0;
+            v->prev_seq = 0;
+        }
+    }
+    Ps4GeoSlot *e = &ps4_geo[idx];
+    if (!e->base) { e->base = base; e->rem = rem; e->gen = 0; e->prev_seq = 0; }
+    if (e->used_seq != pend) {
+        e->prev_seq = e->used_seq;
+        e->used_seq = pend;
+        ps4_geo_pend[ps4_geo_npend++] = idx;
+    }
+    stat_geo_hits++;
+    *buf = e->buf;
+    *off = (VkDeviceSize)(PS4_GEO_ALIGN - rem + (addr - base));
+    return true;
+}
+
+static int ps4_geo_pend_cmp(const void *a, const void *b) {
+    const Ps4GeoSlot *x = &ps4_geo[*(const int *)a], *y = &ps4_geo[*(const int *)b];
+    if (x->base != y->base) return x->base < y->base ? -1 : 1;
+    return x->rem < y->rem ? -1 : x->rem > y->rem;
+}
+
+void ps4_geo_flush(void) {
+    if (!ps4_geo_npend) return;
+    qsort(ps4_geo_pend, (size_t)ps4_geo_npend, sizeof ps4_geo_pend[0], ps4_geo_pend_cmp);
+    uint32_t g = ++vc_gen;
+    static uint64_t pages[4096];
+    for (int i = 0; i < ps4_geo_npend;) {
+        uint64_t lo = ps4_geo[ps4_geo_pend[i]].base, hi = lo + PS4_GEO_WIN;
+        int j = i + 1;
+        for (; j < ps4_geo_npend; j++) {
+            uint64_t b = ps4_geo[ps4_geo_pend[j]].base;
+            if (b > hi) break;
+            if (b + PS4_GEO_WIN > hi) hi = b + PS4_GEO_WIN;
+        }
+        for (uint64_t q = lo; q < hi;) {  // <= 4096 pages (16 MiB) per query: pages[] never truncates
+            uint64_t chunk = 4096ull * VC_PAGE;
+            if (chunk > hi - q) chunk = hi - q;
+            uint64_t pg = VC_PAGE;
+            int n = plat_written_pages(q, chunk, pages, 4096, &pg);
+            if (n < 0 || pg != VC_PAGE) {
+                for (uint64_t p = (q - PT_LO) / VC_PAGE; p < (q + chunk - PT_LO) / VC_PAGE && p < PT_PAGES; p++)
+                    vc_page_gen[p] = g;
+            } else {
+                for (int k = 0; k < n && k < 4096; k++) {
+                    if (pages[k] < PT_LO) continue;
+                    uint64_t p = (pages[k] - PT_LO) / VC_PAGE;
+                    if (p < PT_PAGES) vc_page_gen[p] = g;
+                }
+            }
+            q += chunk;
+        }
+        i = j;
+    }
+    uint64_t npages = PS4_GEO_WIN / VC_PAGE;
+    for (int i = 0; i < ps4_geo_npend; i++) {
+        Ps4GeoSlot *e = &ps4_geo[ps4_geo_pend[i]];
+        if (!e->buf || !e->ptr || !e->base) continue;
+        uint64_t slot_off = PS4_GEO_ALIGN - e->rem;
+        uint64_t p0 = (e->base - PT_LO) / VC_PAGE;
+        bool copied = false;
+        if (e->gen == 0) {
+            if (e->prev_seq && e->prev_seq > vk_completed_seq()) vk_wait_seq(e->prev_seq);
+            memcpy(e->ptr + slot_off, (const void *)(uintptr_t)e->base, PS4_GEO_WIN);
+            stat_geo_copied_bytes += PS4_GEO_WIN;
+            copied = true;
+        } else {
+            bool waited = false;
+            for (uint64_t p = 0; p < npages;) {
+                if (vc_page_gen[p0 + p] <= e->gen) { p++; continue; }
+                uint64_t start = p;
+                while (p < npages && vc_page_gen[p0 + p] > e->gen) p++;
+                if (!waited) {
+                    if (e->prev_seq && e->prev_seq > vk_completed_seq()) vk_wait_seq(e->prev_seq);
+                    waited = true;
+                }
+                uint64_t bytes = (p - start) * VC_PAGE;
+                memcpy(e->ptr + slot_off + start * VC_PAGE,
+                       (const void *)(uintptr_t)(e->base + start * VC_PAGE), bytes);
+                stat_geo_copied_bytes += bytes;
+                copied = true;
+            }
+        }
+        if (copied) vmaFlushAllocation(g_vk.vma, e->mem, 0, VK_WHOLE_SIZE);
+        e->prev_seq = 0;
+        e->gen = g;
+    }
+    ps4_geo_npend = 0;
+}
+#endif
+
 // Vertex / index data from the imported guest heap (renderer.m bind_guest reads g_guest_buffer the same way): the
 // device-local cache above, else read in place - no per-draw copy, no index scan for the copy size. The game fences its
 // CPU writes as on the Switch. Falls back to copies outside the heap or without the import; LARECOMP_VK_COPY_VERTICES=1
@@ -6368,6 +6638,7 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
 static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
+#ifndef __ORBIS__
     if (copy || addr < HEAP_BASE) return false;
     bind_note(kind, addr, size);
     if (gmir_on()) return gmir_direct(addr, size, buf, off);  // (else copied)
@@ -6378,21 +6649,12 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
         if ((int)((o + size - 1) >> gc_shift) != k) {
             // A range across two imports | one VkBuffer can't span them, so it is copied every time it is bound | the
             // vertex cache keeps one buffer for it instead and refreshes only the pages the CPU wrote since the last
-            // frame (PS4: 12 MiB of vertices and 1.7 MiB of indices copied a frame in Hyrule Field). Not cached: the
-            // range has no tracking, or the cache is full.
+            // frame. Not cached: the range has no tracking, or the cache is full.
             if (vcache_lookup(addr, size, buf, off)) return true;
-#if defined(__ORBIS__) && defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
-            return ps4_vertex_heap_direct(o, size, buf, off);
-#else
             return false;  // crosses an imported chunk: copy
-#endif
         }
         if (!gmem_covers(o, size)) return false;
-#ifndef __ORBIS__
-        // PS4: the chunk is the GPU's own memory (RADV imports the guest addresses): binding it in place is free, a
-        // cached copy only costs. The cache there serves the ranges that would otherwise be copied (above).
         if (vcache_lookup(addr, size, buf, off)) return true;
-#endif
         heap_clean(addr, size);
         *buf = gc[k].buf;
         *off = o - ((uint64_t)k << gc_shift);
@@ -6400,13 +6662,49 @@ static bool guest_direct_(int kind, uint64_t addr, uint64_t size, VkBuffer *buf,
     }
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
     if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
-#ifndef __ORBIS__
     if (vcache_lookup(addr, size, buf, off)) return true;
-#endif
     heap_clean(addr, size);  // (read in place)
     *buf = gmem_buf;
     *off = addr - HEAP_BASE;
     return true;
+#else
+    if (copy || !addr) return false;
+    bind_note(kind, addr, size);
+    if (gmir_on()) return gmir_direct(addr, size, buf, off);
+    bool in_heap = addr >= HEAP_BASE && addr - HEAP_BASE < HEAP_MAX && size && size <= HEAP_MAX &&
+                   addr - HEAP_BASE <= HEAP_MAX - size;
+    if (in_heap) {
+        // Fast zero-copy path first: a range in one imported lazy chunk (or the single whole-heap import).
+        uint64_t o = addr - HEAP_BASE;
+        if (gc_lazy) {
+            int k = (int)(o >> gc_shift);
+            if ((o + size - 1) >> gc_shift == (uint64_t)k && gmem_covers(o, size)) {
+                heap_clean(addr, size);
+                *buf = gc[k].buf;
+                *off = o - ((uint64_t)k << gc_shift);
+                return true;
+            }
+        } else {
+            if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
+            if (gmem_buf && addr + size <= HEAP_BASE + gmem_size) {
+                heap_clean(addr, size);  // (read in place)
+                *buf = gmem_buf;
+                *off = addr - HEAP_BASE;
+                return true;
+            }
+        }
+    }
+    // Outside the heap or crossing an imported 16 MiB chunk: the bounded 1 MiB-window geometry cache.
+    if (ps4_geo_get(addr, size, buf, off)) return true;
+#if defined(RETRI_PS4_CONTIGUOUS_VERTEX_HEAP)
+    if (in_heap && gc_lazy) {
+        uint64_t o = addr - HEAP_BASE;
+        if ((int)((o + size - 1) >> gc_shift) != (int)(o >> gc_shift))
+            return ps4_vertex_heap_direct(o, size, buf, off);
+    }
+#endif
+    return false;
+#endif
 }
 
 #if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
@@ -6459,8 +6757,8 @@ static bool ps4_bind_indexed_vertex_prefix(Range v, uint32_t stride, uint32_t at
 #ifdef __ORBIS__
 static VkSpan guest_vertex_span(Range v, uint64_t need) {
     VkSpan span = {0};
-    // A binding can span two lazy heap chunks even if this draw reads only its first chunk.
-    if (need && need < v.size && guest_direct(0, v.addr, need, &span.buf, &span.off)) return span;
+    // A binding can span two imported chunks (or a >1 MiB pool) even if this draw reads only a small prefix.
+    if (need && guest_direct(0, v.addr, need, &span.buf, &span.off)) return span;
     return guest_copy(v.addr, need ? need : 16);
 }
 #endif
@@ -6477,9 +6775,8 @@ static VkSpan guest_vertex_span(Range v, uint64_t need) {
 // Everything the flush path stands in for keeps it (indirect_draw_begin answers false):
 //  - arguments, or the index base, outside the guest heap or not inside one imported range;
 //  - a topology the backend expands on the CPU (quads, fans, polygons) or 8-bit indices, which it widens;
-//  - per-instance vertex streams (divisor): how much one run of instances reads is the instance count's, which is the
-//    GPU's now;
-//  - a vertex stream whose bound range isn't inside one imported range;
+//  - a vertex stream whose bound range isn't inside one imported range (or PS4's bounded geometry cache);
+//    (per-instance divisor streams are allowed: the GPU path binds the stream's full declared range in place)
 //  - a heap whose CPU caches the GPU doesn't snoop on a platform that writes them back by hand (aarch64 Linux): the
 //    write-back over a range the GPU wrote would undo the dispatch. Elsewhere (x86: PS4, desktop) plat_cache_op does
 //    nothing and the memory is coherent;
@@ -6599,6 +6896,14 @@ void vk_exec_reset(void) {
     }
     memset(vertex_heap, 0, sizeof vertex_heap);
 #endif
+#ifdef __ORBIS__
+    for (int i = 0; i < ps4_geo_n; i++)
+        if (ps4_geo[i].buf) vmaDestroyBuffer(g_vk.vma, ps4_geo[i].buf, ps4_geo[i].mem);
+    memset(ps4_geo, 0, sizeof ps4_geo);
+    ps4_geo_n = 0;
+    ps4_geo_npend = 0;
+    ps4_geo_refused = false;
+#endif
     gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
     if (gc_miss) { memset(gc_miss, 0, sizeof(uint32_t) * GC_MAX); memset(gc_miss + GC_MAX, 0xFF, sizeof(uint32_t) * GC_MAX); }
@@ -6608,7 +6913,10 @@ void vk_exec_reset(void) {
     vc_npend = 0;
     vc_free_dead(true);
     vc_bytes = 0;
-    if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
+    if (vc_page_gpu) memset(vc_page_gpu, 0, PT_PAGES);
+#ifdef __ORBIS__
+    if (vc_page_gen) memset(vc_page_gen, 0, PT_PAGES * sizeof *vc_page_gen);
+#endif
     vc_epoch++;
     snap_reset();  // (overlap: the storage copies' ring follows the heap, decided again once it is set up)
     st_defaults();
@@ -7418,6 +7726,47 @@ static bool gwc_find(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) 
     return false;
 }
 
+#ifdef __ORBIS__
+// PS4 structural in-place UBO binding (exact Metal parity: no overlap, coherent heap, one heap import): a GPU-written
+// uniform range stays in its heap import instead of a transient copy / flush wait.
+static bool ps4_ubo_inplace_on(void) {
+    return !overlap_on() && !heap_noncoherent() && !gmir_on();
+}
+static bool ps4_ubo_overlaps_gpu(uint64_t addr, uint64_t size) {
+    if (gwp_full) return true;
+    for (int j = 0; j < ngwp; j++)
+        if (addr < gwp[j].addr + gwp[j].size && gwp[j].addr < addr + size) return true;
+    if (vgw_on() && vgw_hit(addr, size)) return true;
+    return false;
+}
+static bool gwp_inplace_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    if (!ps4_ubo_inplace_on() || !addr || !size || addr < HEAP_BASE || addr + size < addr) return false;
+    if (addr - HEAP_BASE + size > HEAP_MAX || size > g_vk.props.limits.maxUniformBufferRange) return false;
+    uint64_t off = addr - HEAP_BASE;
+    uint32_t ua = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    if (!ua) ua = 1;
+    if (gc_lazy) {
+        if (!gc_shift || !gmem_covers(off, size) || !ps4_ubo_inplace_on()) return false;
+        int k = (int)(off >> gc_shift);
+        if ((off + size - 1) >> gc_shift != (uint64_t)k) return false;
+        if (!gc[k].buf) return false;
+        uint64_t in = off - ((uint64_t)k << gc_shift);
+        if (in >= gc[k].size || size > gc[k].size - in) return false;
+        if (in % ua) return false;
+        *out = ubo_span((VkSpan){gc[k].buf, in, NULL}, size);
+        return true;
+    }
+    if ((!gmem_buf || addr + size > HEAP_BASE + gmem_size) && kernel_heap_size() != gmem_tried) {
+        gmem_tried = kernel_heap_size();
+        gmem_info();
+    }
+    if (!ps4_ubo_inplace_on() || !gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
+    if (off % ua) return false;
+    *out = ubo_span((VkSpan){gmem_buf, off, NULL}, size);
+    return true;
+}
+#endif
+
 // (gwp) A storing dispatch was recorded: its storage slots may hold its results once the GPU has run it
 static void gwp_note_dispatch(VkCommandBuffer cb) {
     if (!gwp_on()) return;
@@ -7425,11 +7774,15 @@ static void gwp_note_dispatch(VkCommandBuffer cb) {
     for (int i = 0; i < 16; i++) {
         uint64_t a = st.sbuf[5][i].addr, n = st.sbuf[5][i].size < GWP_MIN ? GWP_MIN : st.sbuf[5][i].size;
         if (!a) continue;
+#ifdef __ORBIS__
+        if (!ps4_ubo_inplace_on()) gwc_note(cb, a, n, st.sbuf[5][i].size, &barrier);
+#else
         gwc_note(cb, a, n, st.sbuf[5][i].size, &barrier);
+#endif
         int j = 0;
         while (j < ngwp && !(gwp[j].addr == a && gwp[j].size >= n)) j++;
         if (j < ngwp) continue;
-        if (ngwp == GWP_N) { gwp_full = true; break; }
+        if (ngwp == GWP_N) { gwp_full = true; continue; }
         gwp[ngwp].addr = a, gwp[ngwp++].size = n;
     }
     if (barrier) vk_full_barrier(cb);  // (the copies, before draws read them as uniforms)
@@ -7450,6 +7803,9 @@ static void gwp_wait_k(int stage, const ShaderInfo *si, uint32_t kmask, bool no_
         bool hit = gwp_full;
         for (int j = 0; j < ngwp && !hit; j++) hit = r.addr < gwp[j].addr + gwp[j].size && gwp[j].addr < r.addr + size;
         if (!hit) continue;
+#ifdef __ORBIS__
+        if (!no_copy && gwp_inplace_ubo(r.addr, size, &b)) continue;  // (bound in place: no flush needed)
+#endif
         { static int n; if (gw_log(&n)) LOG("[gw] frame %llu fs %016llx: stage %d cb%d %llx+%llu: written by a dispatch not run yet - waiting\n", GW_AT(), stage, k,
                                              (unsigned long long)r.addr, (unsigned long long)size); }
         wait_why = "uniforms a dispatch writes";
@@ -7613,13 +7969,13 @@ static bool indirect_draw_begin(const CmdRec *r, const CmdRec *d, IndirectArgs *
         Range v = st.vbuf[s];
         if (!v.addr) continue;  // (the zero binding: no data)
         if (!v.size) { indirect_why = "vertex stream with no declared range"; return false; }
-        if (st.stream[s][1]) {  // (per-instance data: how much a run reads is the GPU's instance count)
-            indirect_why = "per-instance vertex stream (divisor)";
-            return false;
-        }
         VkBuffer vb;
         VkDeviceSize vo;
         if (!heap_import_at(v.addr, v.size, &vb, &vo, &left)) {
+#ifdef __ORBIS__
+            // Cross-chunk or out-of-heap (EoW's 0x40c... pools): the geometry cache binds the full declared range.
+            if (ps4_geo_get(v.addr, v.size, &vb, &vo)) continue;
+#endif
             indirect_why = "a vertex stream outside one imported range";
             return false;
         }
@@ -8585,7 +8941,15 @@ static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind) {
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            bool idx_direct = false;
+            if (iaddr % isz == 0) idx_direct = guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off);
+#ifdef __ORBIS__
+            else {  // the geometry cache's 64-byte-aligned slot offsets handle an unaligned index base
+                bind_note(1, iaddr, (uint64_t)count * isz);
+                idx_direct = ps4_geo_get(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off);
+            }
+#endif
+            if (idx_direct) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
 #if defined(__ORBIS__) && defined(RETRI_PS4_INDEXED_VERTEX_PREFIX)
@@ -8697,9 +9061,10 @@ static void draw_(CmdRec *r, bool indexed, const IndirectArgs *ind) {
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
 #ifdef __ORBIS__
-            else if (!indexed || vl.divisor[s]) sp = guest_vertex_span(v, need);
-#endif
+            else sp = guest_vertex_span(v, need);
+#else
             else sp = guest_copy(v.addr, need ? need : 16);
+#endif
         }
         VkDeviceSize off = sp.off;
         if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
@@ -9998,6 +10363,59 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_CLEAR_BUFFER: {  // (address, size, 32-bit value; EoW resets its culling counters with it): in order
             if (g_interp_replaying || !r->x[0] || r->x[1] > (1ull << 30)) break;  // with the GPU work before, as a copy
+            uint64_t addr = r->x[0], size = r->x[1];
+            uint32_t value = (uint32_t)r->x[2];
+#ifdef __ORBIS__
+            if (size && !overlap_on() && !snap_on() && !heap_noncoherent() && !gmir_on() &&
+                addr >= HEAP_BASE && addr - HEAP_BASE <= HEAP_MAX && size <= HEAP_MAX - (addr - HEAP_BASE) &&
+                (addr & 3) == 0 && (size & 3) == 0) {
+                uint64_t o = addr - HEAP_BASE;
+                bool fast = false;
+                if (gc_lazy && gc_shift) {
+                    fast = gmem_covers(o, size) && !heap_noncoherent();
+                    for (uint64_t cur = o, left = size; fast && left;) {
+                        int k = (int)(cur >> gc_shift);
+                        uint64_t in = cur - ((uint64_t)k << gc_shift);
+                        uint64_t piece = (1ull << gc_shift) - in;
+                        if (piece > left) piece = left;
+                        if (k < 0 || k >= gc_n || !gc[k].buf || in >= gc[k].size || piece > gc[k].size - in) {
+                            fast = false;
+                            break;
+                        }
+                        cur += piece;
+                        left -= piece;
+                    }
+                } else {
+                    fast = gmem_buf && o + size <= gmem_size && !heap_noncoherent();
+                }
+                if (fast) {
+                    vk_end_pass();
+                    VkCommandBuffer cb = vk_cmd();
+                    vk_full_barrier(cb);
+                    if (gc_lazy && gc_shift) {
+                        for (uint64_t cur = o, left = size; left;) {
+                            int k = (int)(cur >> gc_shift);
+                            uint64_t in = cur - ((uint64_t)k << gc_shift);
+                            uint64_t piece = (1ull << gc_shift) - in;
+                            if (piece > left) piece = left;
+                            rec_CmdFillBuffer(cb, gc[k].buf, (VkDeviceSize)in, (VkDeviceSize)piece, value);
+                            cur += piece;
+                            left -= piece;
+                        }
+                    } else {
+                        rec_CmdFillBuffer(cb, gmem_buf, (VkDeviceSize)o, (VkDeviceSize)size, value);
+                    }
+                    vk_full_barrier(cb);
+                    guest_copy_flush();
+                    for (int j = 0; j < ngwc; j++)
+                        if (gwc[j].addr < addr + size && addr < gwc[j].addr + gwc[j].size) gwc_drop(j--);
+                    if (ngwp < GWP_N) { gwp[ngwp].addr = addr; gwp[ngwp++].size = size; }
+                    else gwp_full = true;
+                    vc_mark_gpu(addr, addr + size);
+                    break;
+                }
+            }
+#endif
             wait_why = "clear buffer";
             renderer_flush();
             uint32_t *d = (uint32_t *)(uintptr_t)r->x[0];
