@@ -431,6 +431,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->astc_bw = b->astc_bh = 0;
 #ifdef __ORBIS__
     b->astc_shift = 0;
+    b->astc_bc3 = false;
 #endif
     b->cpu_bc = BC_NONE;
     static int cpu_bc = -1;  // LARECOMP_VK_CPU_BC=1: BC formats decoded on the CPU although the driver lists them (tests)
@@ -461,6 +462,15 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                     if (levels > m) levels = m;
                     LOG("[vk] PS4 ASTC cap: %ux%u -> %ux%u (shift %u, fmt %#x, mips %u -> %u)\n",
                         orig_w, orig_h, tw, th, b->astc_shift, t->format, t->levels, levels);
+                }
+                // Re-encode larger CPU-decoded ASTC textures (>= 128x128) to hardware BC3 (DXT5): exact 4x
+                // VRAM reduction (e.g. 535 MB of ASTC map/UI textures -> 134 MB) at native resolution on GCN.
+                if ((uint64_t)tw * th >= (128u * 128u)) {
+                    VkFormat bc3 = b->astc_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+                    if (format_supports(bc3, need)) {
+                        b->astc_bc3 = true;
+                        vf = bc3;
+                    }
                 }
             }
 #endif
@@ -529,6 +539,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             ci.usage, ci.flags, ci.mipLevels, ci.arrayLayers, (unsigned)ci.samples);
         vk_log_memory("image creation failed");
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
+#ifdef __ORBIS__
+        b->astc_bc3 = false;
+#endif
         ci.pNext = NULL;  // (g_vk.lean_usage: the fallback image is mutable as before, no format list)
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         b->nview_fmt = 0;
@@ -753,12 +766,117 @@ static uint32_t u32_gcd(uint32_t a, uint32_t b) {
     return a ? a : 1;
 }
 
+// Fast bounding-box BC3 (DXT5) encoder for CPU-decoded ASTC textures on PS4: 16 bytes per 4x4 block (4x smaller
+// VRAM & staging than RGBA8, native hardware decompression on AMD GCN). Handles arbitrary non-multiple-of-4 sizes
+// by edge-clamping partial border blocks.
+static void encode_bc3_block(const uint8_t px[16][4], uint8_t out[16]) {
+    // 1. Alpha block (8 bytes, BC4 8-value mode)
+    uint8_t mina = 255, maxa = 0;
+    for (int i = 0; i < 16; i++) {
+        uint8_t a = px[i][3];
+        if (a < mina) mina = a;
+        if (a > maxa) maxa = a;
+    }
+    out[0] = maxa;
+    out[1] = mina;
+    if (maxa == mina) {
+        memset(out + 2, 0, 6);
+    } else {
+        uint32_t span = (uint32_t)(maxa - mina), half = span >> 1;
+        uint64_t abits = 0;
+        for (int i = 0; i < 16; i++) {
+            uint32_t k = ((uint32_t)(maxa - px[i][3]) * 7u + half) / span;  // 0..7
+            uint64_t code = k == 0 ? 0 : (k == 7 ? 1 : (uint64_t)(k + 1));
+            abits |= code << (i * 3);
+        }
+        for (int b = 0; b < 6; b++) out[2 + b] = (uint8_t)(abits >> (b * 8));
+    }
+    // 2. Color block (8 bytes, BC1 4-color mode with covariance-aligned bounding-box diagonal)
+    int minc[3] = {255, 255, 255}, maxc[3] = {0, 0, 0}, sum[3] = {0, 0, 0};
+    for (int i = 0; i < 16; i++) {
+        for (int c = 0; c < 3; c++) {
+            int v = px[i][c];
+            if (v < minc[c]) minc[c] = v;
+            if (v > maxc[c]) maxc[c] = v;
+            sum[c] += v;
+        }
+    }
+    int e0[3], e1[3];
+    for (int c = 0; c < 3; c++) {
+        int ins = (maxc[c] - minc[c]) >> 4;
+        e0[c] = maxc[c] - ins;
+        e1[c] = minc[c] + ins;
+    }
+    int dom = 0;
+    if (maxc[1] - minc[1] > maxc[dom] - minc[dom]) dom = 1;
+    if (maxc[2] - minc[2] > maxc[dom] - minc[dom]) dom = 2;
+    int mean[3] = {sum[0] >> 4, sum[1] >> 4, sum[2] >> 4};
+    for (int c = 0; c < 3; c++) {
+        if (c == dom) continue;
+        int cov = 0;
+        for (int i = 0; i < 16; i++) cov += (px[i][dom] - mean[dom]) * (px[i][c] - mean[c]);
+        if (cov < 0) { int t = e0[c]; e0[c] = e1[c]; e1[c] = t; }
+    }
+    uint16_t c0 = (uint16_t)(((e0[0] & 0xF8) << 8) | ((e0[1] & 0xFC) << 3) | (e0[2] >> 3));
+    uint16_t c1 = (uint16_t)(((e1[0] & 0xF8) << 8) | ((e1[1] & 0xFC) << 3) | (e1[2] >> 3));
+    if (c0 < c1) { uint16_t t = c0; c0 = c1; c1 = t; }
+    out[8] = (uint8_t)(c0 & 0xFF); out[9] = (uint8_t)(c0 >> 8);
+    out[10] = (uint8_t)(c1 & 0xFF); out[11] = (uint8_t)(c1 >> 8);
+    if (c0 == c1) {
+        memset(out + 12, 0, 4);
+        return;
+    }
+    int p[4][3];
+    p[0][0] = ((c0 >> 11) & 31) * 255 / 31; p[0][1] = ((c0 >> 5) & 63) * 255 / 63; p[0][2] = (c0 & 31) * 255 / 31;
+    p[1][0] = ((c1 >> 11) & 31) * 255 / 31; p[1][1] = ((c1 >> 5) & 63) * 255 / 63; p[1][2] = (c1 & 31) * 255 / 31;
+    for (int k = 0; k < 3; k++) {
+        p[2][k] = (2 * p[0][k] + p[1][k] + 1) / 3;
+        p[3][k] = (p[0][k] + 2 * p[1][k] + 1) / 3;
+    }
+    uint32_t cbits = 0;
+    for (int i = 0; i < 16; i++) {
+        int r = px[i][0], g = px[i][1], bl = px[i][2];
+        int best = 0, best_d = 0x7fffffff;
+        for (int k = 0; k < 4; k++) {
+            int dr = r - p[k][0], dg = g - p[k][1], db = bl - p[k][2];
+            int d = dr * dr + dg * dg + db * db;
+            if (d < best_d) { best_d = d; best = k; }
+        }
+        cbits |= (uint32_t)best << (i * 2);
+    }
+    out[12] = (uint8_t)(cbits & 0xFF); out[13] = (uint8_t)((cbits >> 8) & 0xFF);
+    out[14] = (uint8_t)((cbits >> 16) & 0xFF); out[15] = (uint8_t)((cbits >> 24) & 0xFF);
+}
+
+static void encode_bc3_rows(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t src_stride_px, uint8_t *dst_bc3) {
+    uint32_t bw = (w + 3) >> 2, bh = (h + 3) >> 2;
+    for (uint32_t by = 0; by < bh; by++) {
+        uint32_t y0 = by << 2;
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            uint32_t x0 = bx << 2;
+            uint8_t blk[16][4];
+            for (uint32_t dy = 0; dy < 4; dy++) {
+                uint32_t y = y0 + dy < h ? y0 + dy : h - 1;
+                const uint8_t *row = rgba + (uint64_t)y * src_stride_px * 4;
+                for (uint32_t dx = 0; dx < 4; dx++) {
+                    uint32_t x = x0 + dx < w ? x0 + dx : w - 1;
+                    const uint8_t *p = row + (uint64_t)x * 4;
+                    uint8_t *d = blk[(dy << 2) | dx];
+                    d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = p[3];
+                }
+            }
+            encode_bc3_block(blk, dst_bc3 + ((uint64_t)by * bw + bx) * 16);
+        }
+    }
+}
+
 // Decode a giant single-mip ASTC texture in small CPU stripes and box-downsample by `scale` (2/4/8) into a
-// bounded staging span so we never allocate >2 MiB of ring memory or >12 MiB of VRAM for 7200x5184 maps.
+// bounded staging span (either BC3 when b->astc_bc3 is set, or RGBA8). Never allocates >4 MiB CPU scratch.
 static void upload_astc_downsampled(TexBackend *b, const FormatInfo *fi, LevelLayout level, const uint8_t *blocks,
                                     uint32_t layer, uint32_t mip, uint32_t dst_w, uint32_t dst_h, uint32_t scale) {
     const uint32_t block_row = fi->bh ? fi->bh : 4;
-    const uint32_t step = (block_row / u32_gcd(block_row, scale)) * scale;  // lcm(bh, scale)
+    const uint32_t align_y = b->astc_bc3 ? scale * 4u : scale;
+    const uint32_t step = (block_row / u32_gcd(block_row, align_y)) * align_y;  // lcm(bh, align_y)
     const uint64_t src_row_bytes = (uint64_t)level.w * 4;
     uint32_t steps = (uint32_t)((4u << 20) / (src_row_bytes * step));
     if (steps < 1) steps = 1;
@@ -768,7 +886,12 @@ static void upload_astc_downsampled(TexBackend *b, const FormatInfo *fi, LevelLa
     if (!rgba) FATAL("OOM decoding ASTC stripe (%ux%u)\n", level.w, src_stripe_h);
     uint32_t dst_stripe_h = (src_stripe_h + scale - 1) / scale;
     if (dst_stripe_h > dst_h) dst_stripe_h = dst_h;
-    VkSpan scratch = vk_transient((uint64_t)dst_w * dst_stripe_h * 4, 16);
+    uint8_t *down = b->astc_bc3 ? malloc((uint64_t)dst_w * dst_stripe_h * 4) : NULL;
+    if (b->astc_bc3 && !down) FATAL("OOM downsampling ASTC stripe (%ux%u)\n", dst_w, dst_stripe_h);
+    const uint32_t bw4 = (dst_w + 3) >> 2, bh4_total = (dst_h + 3) >> 2;
+    VkSpan scratch = b->astc_bc3
+        ? vk_transient((uint64_t)bw4 * bh4_total * 16, 16)  // whole BC3 mip is <= 4 MiB: single copy, zero GPU stall!
+        : vk_transient((uint64_t)dst_w * dst_stripe_h * 4, 16);
     for (uint32_t y0 = 0; y0 < level.h; ) {
         uint32_t src_rows = level.h - y0 < src_stripe_h ? level.h - y0 : src_stripe_h;
         uint32_t dy0 = y0 / scale;
@@ -779,7 +902,7 @@ static void upload_astc_downsampled(TexBackend *b, const FormatInfo *fi, LevelLa
         if (!dst_rows) break;
         const uint8_t *stripe = blocks + (uint64_t)(y0 / block_row) * level.wb * fi->bpb;
         astc_decode_ldr(stripe, level.w, src_rows, b->astc_bw, b->astc_bh, b->astc_srgb, rgba);
-        uint8_t *out = scratch.ptr;
+        uint8_t *out = b->astc_bc3 ? down : (uint8_t *)scratch.ptr;
         for (uint32_t dy = 0; dy < dst_rows; dy++) {
             uint32_t sy0 = dy * scale, sy1 = sy0 + scale;
             if (sy1 > src_rows) sy1 = src_rows;
@@ -802,14 +925,54 @@ static void upload_astc_downsampled(TexBackend *b, const FormatInfo *fi, LevelLa
                 drow[dx * 4 + 3] = (uint8_t)(a / cnt);
             }
         }
-        VkBufferImageCopy region = {.bufferOffset = scratch.off, .bufferRowLength = dst_w,
-                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
-                                    .imageOffset = {0, (int32_t)dy0, 0}, .imageExtent = {dst_w, dst_rows, 1}};
-        rec_CmdCopyBufferToImage(vk_upload_cmd(), scratch.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        if (b->astc_bc3) {
+            encode_bc3_rows(down, dst_w, dst_rows, dst_w, (uint8_t *)scratch.ptr + (uint64_t)(dy0 >> 2) * bw4 * 16);
+        } else {
+            VkBufferImageCopy region = {.bufferOffset = scratch.off, .bufferRowLength = dst_w,
+                                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
+                                        .imageOffset = {0, (int32_t)dy0, 0}, .imageExtent = {dst_w, dst_rows, 1}};
+            rec_CmdCopyBufferToImage(vk_upload_cmd(), scratch.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            if (y0 + src_rows < level.h && dy0 + dst_rows < dst_h) vk_submit_uploads_now();
+        }
         y0 += src_rows;
-        if (y0 < level.h && dy0 + dst_rows < dst_h) vk_submit_uploads_now();
+    }
+    if (b->astc_bc3) {
+        VkBufferImageCopy region = {.bufferOffset = scratch.off, .bufferRowLength = bw4 * 4,
+                                    .bufferImageHeight = bh4_total * 4,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
+                                    .imageExtent = {dst_w, dst_h, 1}};
+        rec_CmdCopyBufferToImage(vk_upload_cmd(), scratch.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    free(down);
+    free(rgba);
+}
+
+// Decode a regular-size (<=2048px) ASTC mip on CPU and re-encode directly into a BC3 staging span (4x smaller).
+static void upload_astc_bc3(TexBackend *b, const FormatInfo *fi, LevelLayout level, const uint8_t *blocks,
+                            uint32_t layer, uint32_t mip, uint32_t dst_w, uint32_t dst_h) {
+    const uint32_t block_row = fi->bh ? fi->bh : 4;
+    const uint32_t step = (block_row / u32_gcd(block_row, 4u)) * 4u;  // lcm(bh, 4)
+    const uint64_t src_row_bytes = (uint64_t)level.w * 4;
+    uint32_t steps = (uint32_t)((4u << 20) / (src_row_bytes * step));
+    if (steps < 1) steps = 1;
+    uint32_t stripe_h = steps * step;
+    if (stripe_h > dst_h) stripe_h = dst_h;
+    uint8_t *rgba = malloc(src_row_bytes * stripe_h);
+    if (!rgba) FATAL("OOM decoding ASTC->BC3 stripe (%ux%u)\n", level.w, stripe_h);
+    const uint32_t bw4 = (dst_w + 3) >> 2, bh4 = (dst_h + 3) >> 2;
+    VkSpan s = vk_transient((uint64_t)bw4 * bh4 * 16, 16);
+    for (uint32_t y0 = 0; y0 < dst_h; ) {
+        uint32_t rows = dst_h - y0 < stripe_h ? dst_h - y0 : stripe_h;
+        const uint8_t *stripe = blocks + (uint64_t)(y0 / block_row) * level.wb * fi->bpb;
+        astc_decode_ldr(stripe, level.w, rows, b->astc_bw, b->astc_bh, b->astc_srgb, rgba);
+        encode_bc3_rows(rgba, dst_w, rows, level.w, (uint8_t *)s.ptr + (uint64_t)(y0 >> 2) * bw4 * 16);
+        y0 += rows;
     }
     free(rgba);
+    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = bw4 * 4, .bufferImageHeight = bh4 * 4,
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1},
+                            .imageExtent = {dst_w, dst_h, 1}};
+    rec_CmdCopyBufferToImage(vk_upload_cmd(), s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
 }
 #endif
 
@@ -922,6 +1085,14 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                     const uint32_t dw = level_w(b, lv), dh = level_h(b, lv);
                     vk_dl_note_upload((void *)b->image, dw, dh, lv);
                     upload_astc_downsampled(b, fi, l, blocks, layer, lv, dw, dh, 1u << b->astc_shift);
+                    free(blocks);
+                    continue;
+                }
+                if (b->astc_bw && b->astc_bc3) {
+                    const uint32_t w = l.w < level_w(b, lv) ? l.w : level_w(b, lv);
+                    const uint32_t h = l.h < level_h(b, lv) ? l.h : level_h(b, lv);
+                    vk_dl_note_upload((void *)b->image, w, h, lv);
+                    upload_astc_bc3(b, fi, l, blocks, layer, lv, w, h);
                     free(blocks);
                     continue;
                 }

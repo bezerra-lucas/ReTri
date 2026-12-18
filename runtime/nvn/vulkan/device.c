@@ -1001,6 +1001,11 @@ static void create_device(void) {
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from what volk loaded)
 #endif
+#ifdef __ORBIS__
+    // PS4 has 4.5 GB unified RAM: VMA's default 256 MiB blocks waste 200+ MiB of slack and fail with ENOMEM
+    // under fragmentation. 32 MiB blocks keep slack bounded and return memory to Orbis when levels unload.
+    ai.preferredLargeHeapBlockSize = 32ull << 20;
+#endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
     vk_log_memory("start");
 

@@ -145,6 +145,7 @@ typedef struct TexBackend {
     bool astc_srgb;
 #ifdef __ORBIS__
     uint8_t astc_shift;  // power-of-two downscale (0..3) for giant CPU-decoded ASTC textures (>2048 px)
+    bool astc_bc3;       // re-encoded to hardware BC3 (DXT5, 4x smaller VRAM than RGBA8) on upload
 #endif
     uint8_t cpu_bc;      // a BC format the driver doesn't list: decoded on upload (runtime/nvn/bc.h kind)
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
