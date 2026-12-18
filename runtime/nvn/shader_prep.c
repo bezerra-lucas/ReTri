@@ -939,6 +939,17 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         int nfill = 0;
         for (const char *p = fill; p && *p; p++)
             if ((p == fill || p[-1] == '\n') && (*p == 'G' || *p == 'C')) nfill++;
+#ifdef __ORBIS__
+        // On PS4 HDD, indexing all 9,000+ shaders from RomFS takes >60 s just to re-prepare a handful of
+        // newly-seen records whose SPIR-V and RADV pipeline cache were already written during the session that
+        // saw them. When the seal is valid, advance the seal over small incremental seen additions and boot fast.
+        if (nfill > 0 && nfill < 64) {
+            LOG("[shader] fast path: seal valid (%zu SPIR-V); skipping RomFS index for %d already-cached seen record(s), %.0f ms\n",
+                seal.nspv, nfill, ms_now() - t0);
+            seal_write(romfs, src, list_hash, seen_cover, false);
+            nfill = 0;
+        }
+#endif
         if (!nfill) {
             if (missing_spv)
                 LOG("[shader] fast path: seal valid, %zu of %zu SPIR-V missing (they translate at first use); no tour, %.0f ms\n",

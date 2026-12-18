@@ -118,6 +118,7 @@ static uint64_t submit_seq;  // last handed to the recorder (= submitted, with t
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
 static int passes_in_sub;  // render passes in the submission being recorded (LARECOMP_CHUNK_PASSES, begin_pass)
+static uint64_t sub_ring_bytes;  // transient ring bytes allocated in the current unsubmitted submission
 
 // CPU / GPU overlap (as renderer.m: the Metal backend, metal-overlap). The game's frame loop submits a frame, presents
 // it, and at once waits on that frame's fence (every SyncWait is on the newest submission), so it builds frame N+1
@@ -702,6 +703,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     pthread_mutex_unlock(&seq_lock);
     if (g_vk.cb_early_reset) cb_early_reset(s);
     passes_in_sub = 0;
+    sub_ring_bytes = 0;
     stat_flushes++;
     cum_submits++;
     gmir_writeback();  // (the readbacks already done)
@@ -967,6 +969,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
         if (off + size <= c->size) {
             c->used = off + size;
             c->seq = pending;
+            sub_ring_bytes += size;
             stat_upload_bytes += size;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
@@ -996,6 +999,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
+    sub_ring_bytes += size;
     stat_upload_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
@@ -1837,7 +1841,7 @@ static void begin_pass(void) {
             if (!logged) { logged = true; LOG("[vk] submission chunks off: the guest heap is one userptr import (AMD)\n"); }
             c = 0;
         }
-        bool ring_full = active >= 0 && chunks[active].used > (CHUNK_SIZE * 3 / 4);
+        bool ring_full = sub_ring_bytes > (CHUNK_SIZE * 3 / 4);
         if ((c > 0 && ++passes_in_sub >= c) || ring_full) {
             uint64_t was = vk_pending_seq();
             renderer_submit();

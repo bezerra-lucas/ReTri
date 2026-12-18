@@ -654,6 +654,8 @@ void plat_init(void) {
     setenv("MESA_SHADER_CACHE_DIR", "/data/retri/cache/radv", 0);
     setenv("LARECOMP_DATA_HOME", "/data/retri", 0);
 
+    // Preserve the previous session's log so a crash backtrace survives an immediate relaunch
+    rename("/data/retri/eowrecomp.log", "/data/retri/eowrecomp.prev.log");
     // Redirect fd 1/2 directly to /data/retri/eowrecomp.log so all LOG()/stderr/Mesa lines persist on PS4 HDD
     int log_fd = open("/data/retri/eowrecomp.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (log_fd >= 0) {
